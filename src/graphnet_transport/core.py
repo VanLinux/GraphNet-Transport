@@ -73,6 +73,7 @@ def graph_to_matrix(G, attribute="weight"):
     a = np.full((len(nodes), len(nodes)), np.nan)
     np.fill_diagonal(a, 0)
     index = {name: pos for pos, name in enumerate(nodes)}
+    seen = set()
     for u, v, data in G.edges(data=True):
         raw = data.get(attribute, data.get("weight", 1))
         try:
@@ -82,7 +83,8 @@ def graph_to_matrix(G, attribute="weight"):
         if not math.isfinite(val):
             raise ValueError("Los pesos deben ser finitos.")
         i, j = index[u], index[v]
-        a[i, j] = min(a[i, j], val) if np.isfinite(a[i, j]) and i != j else val
+        a[i, j] = min(a[i, j], val) if (i, j) in seen else val
+        seen.add((i, j))
         if not G.is_directed():
             a[j, i] = a[i, j]
     return a, [str(x) for x in nodes]
@@ -132,7 +134,8 @@ def network_metrics(G):
         "centralidad_grado": nx.degree_centrality(G),
         "componentes_fuertes": nx.number_strongly_connected_components(G) if G.is_directed() else nx.number_connected_components(G),
         "puntos_articulacion": list(nx.articulation_points(H)),
-        "puentes": list(nx.bridges(H)),
+        "puentes": [(u, v) for u, v in nx.bridges(H) if G.number_of_edges(u, v)
+                    + (G.number_of_edges(v, u) if G.is_directed() else 0) == 1],
     }
     # For simple graphs without loops: directed n(n-1), undirected n(n-1)/2.
     n = G.number_of_nodes()
@@ -152,8 +155,15 @@ def network_metrics(G):
 def graph_matrices(G):
     nodes = list(G.nodes)
     A = nx.to_numpy_array(G, nodelist=nodes, weight=None, dtype=float)
+    laplacian = np.diag(A.sum(axis=1)) - A
     D = np.diag(A.sum(axis=1))
-    return {"adyacencia": A, "grados": D, "laplaciana": D-A,
+    if not G.is_directed():
+        D += np.diag(A.diagonal())
+    G2 = G if G.is_multigraph() else (nx.MultiDiGraph(G) if G.is_directed() else nx.MultiGraph(G))
+    from .project import matrix_from_graph, normalize
+    incidence, _, edges = matrix_from_graph(normalize(G2), "Incidencia")
+    return {"adyacencia": A, "grados": D, "laplaciana": laplacian, "incidencia": incidence,
+            "columnas de incidencia": edges, "pesos": graph_to_matrix(G)[0],
             "alcanzabilidad": (nx.to_numpy_array(nx.transitive_closure(G), nodelist=nodes, weight=None) > 0).astype(int)}
 
 
@@ -197,7 +207,7 @@ def spanning_tree(G, algorithm="kruskal"):
             "componentes": nx.number_connected_components(T)}
 
 
-def maximum_flow(G, source, sink):
+def maximum_flow(G, source, sink, flow_func=None):
     if source not in G or sink not in G or source == sink:
         raise ValueError("Seleccione fuente y sumidero diferentes y existentes.")
     H = nx.DiGraph()
@@ -212,8 +222,8 @@ def maximum_flow(G, source, sink):
                 H[start][end]["capacity"] += capacity
             else:
                 H.add_edge(start, end, capacity=capacity)
-    value, flow = nx.maximum_flow(H, source, sink, capacity="capacity")
-    cut, partition = nx.minimum_cut(H, source, sink, capacity="capacity")
+    value, flow = nx.maximum_flow(H, source, sink, capacity="capacity", flow_func=flow_func)
+    cut, partition = nx.minimum_cut(H, source, sink, capacity="capacity", flow_func=flow_func)
     return {"flujo_maximo": value, "flujo_por_arco": flow,
             "corte_minimo": cut, "particion": [list(x) for x in partition]}
 

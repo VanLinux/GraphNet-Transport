@@ -22,11 +22,13 @@ def test_categorized_ui_and_calculations(monkeypatch):
     w = MainWindow()
     try:
         assert len(GROUPS) >= 7
-        assert len(TASKS) == 19
+        assert len(TASKS) >= 19
         assert not w.report_button.isEnabled()
         set_algorithm(w, "Caminos mínimos", "Dijkstra")
         assert w.source.isVisible() is False or not w.isVisible()  # window not shown
         assert "costos" in w.data_help.text()
+        assert not w._result
+        w.load_example()
         w.calculate()
         result = w._result
         assert result["costo"] == 5.0
@@ -70,6 +72,7 @@ def test_categorized_ui_and_calculations(monkeypatch):
         assert w.table.rowCount() == 2
         assert w.table.columnCount() == 2
         assert "fila" in w.data_help.text()
+        w.load_example()
         w.calculate()
         result = w._result
         assert result["lambda_2"] == pytest.approx(0.7)
@@ -89,6 +92,7 @@ def test_categorized_ui_and_calculations(monkeypatch):
 
         set_algorithm(w, "Equilibrio de transporte", "Equilibrio de Wardrop: rutas paralelas")
         assert w.table.rowCount() == 2
+        w.load_example()
         w.calculate()
         result = w._result
         assert sum(result["flujos"]) == pytest.approx(12)
@@ -107,6 +111,7 @@ def test_export_latex_from_gui(tmp_path, monkeypatch):
     w = MainWindow()
     try:
         set_algorithm(w, "Caminos mínimos", "Dijkstra")
+        w.load_example()
         w.calculate()
         assert w.report_button.isEnabled()
         monkeypatch.setattr(QInputDialog, "getText", lambda *args: ("Camino óptimo #1", True))
@@ -125,3 +130,35 @@ def test_export_latex_from_gui(tmp_path, monkeypatch):
         assert (tmp_path / "Camino_optimo_1_2.tex").exists()
     finally:
         w.close()
+
+
+def test_workspace_braess_project_roundtrip(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(QMessageBox, "critical", lambda _parent, _title, detail: pytest.fail(str(detail)))
+    window = MainWindow()
+    restored = MainWindow()
+    try:
+        assert window.selector.currentText() == "Inicio y alcance"
+        assert window.graph_editor.graph.number_of_edges() == 0
+        assert window.table.item(0, 1).text() == ""
+        window.open_module(1, 0)
+        window.graph_editor.import_matrix("0\t2\n0\t0")
+        assert window.graph_editor.graph.number_of_edges("1", "2") == 2
+        window.open_module(2, 0)
+        window.transport.mode.setCurrentText("Paradoja de Braess")
+        window.transport.example()
+        context, work = window.transport.plan()
+        result = work(lambda _: None, None)
+        window.transport.accept_result(result, context)
+        assert result["Paradoja"] is True
+        assert "Resumen de escenarios" in window.transport.output.toPlainText()
+        target = tmp_path / "Proyecto.graph"
+        assert window.write_project(target)
+        restored.load_workspace(target)
+        assert restored.transport.result["Índice de Braess"] == pytest.approx(80 / 65)
+        assert len(restored.transport.scenarios) == 1
+        assert restored.graph_editor.graph.number_of_edges() == 5
+        assert restored.project_payload()["metadata"] == window.project_payload()["metadata"]
+    finally:
+        window.close()
+        restored.close()

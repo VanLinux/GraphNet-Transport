@@ -112,6 +112,13 @@ def _result_block(value, level=0) -> str:
             parts.extend((head + "{" + escape_latex(str(key).replace("_", " ")) + "}", _result_block(entry, level+1)))
         return "\n".join(parts) if parts else r"\emph{Sin resultados.}"
     if isinstance(value, (list, tuple)):
+        if value and all(isinstance(row, dict) and all(not isinstance(v, dict) for v in row.values()) for row in value):
+            columns = list(dict.fromkeys(k for row in value for k in row))
+            if columns:
+                tables = []
+                for start in range(0, min(len(value), 60), 22):
+                    tables.append(_compact_table(columns, ([row.get(k) for k in columns] for row in value[start:start + 22])))
+                return "\n".join(tables)
         if value and all(isinstance(x, (list, tuple)) for x in value):
             try:
                 return _matrix_table(value)
@@ -277,6 +284,14 @@ _MATH = {
              "El método selecciona aristas de costo mínimo que amplían el árbol; una red desconectada produce un bosque."),
     "flow": ("Conservación de flujo", r"\max\sum_{(s,v)\in E} f_{sv},\quad 0\leq f_{uv}\leq K_{uv},\quad \sum_u f_{uv}=\sum_w f_{vw}.",
              "Se respetan capacidades y conservación de flujo en nodos internos; el flujo máximo coincide con la capacidad del corte mínimo."),
+    "system_optimum": ("Óptimo del sistema", r"Z(x)=\sum_a x_a t_a(x_a),\qquad c_a^m=t_a(x_a)+x_a t'_a(x_a).",
+        "La conservación de demanda se aplica a cada par origen-destino."),
+    "network_ue": ("Equilibrio del usuario", r"\min_x\; \sum_a \int_0^{x_a} t_a(w)\,dw.",
+        "Cada ruta utilizada tiene costo mínimo entre las rutas permitidas de su par OD."),
+    "braess": ("Comparación de equilibrios", r"I_B=\frac{Z(\mathrm{UE},\mathrm{modificada})}{Z(\mathrm{UE},\mathrm{original})}.",
+        "Se emplea la misma demanda en ambas redes y se informa una tolerancia de comparación."),
+    "poa": ("Precio de la anarquía", r"\mathrm{PoA}=\frac{Z(\mathrm{UE})}{Z(\mathrm{SO})}.",
+        "Se compara el costo total calculado con la misma demanda y los mismos costos."),
     "wardrop": ("Equilibrio del usuario", r"t_i(x_i)=a_i+b_ix_i,\qquad x_i>0\Rightarrow t_i(x_i)=t^*.",
                 "Modelo de rutas paralelas con demanda fija y tiempos afines no decrecientes."),
     "markov": ("Evolución de una cadena de Markov", r"\boldsymbol{\pi}^{(n)}=\boldsymbol{\pi}^{(0)}P^n,\qquad \boldsymbol{\pi}^*P=\boldsymbol{\pi}^*.",
@@ -300,7 +315,9 @@ def _math_section(algorithm, description):
         "grado": "metrics", "conteo de caminos": "counting",
         "dijkstra": "dijkstra", "bellman": "bellman-ford", "floyd": "floyd",
         "euler": "euler", "hamilton": "hamilton", "kruskal": "kruskal", "prim": "prim",
-        "flujo máximo": "flow", "wardrop": "wardrop", "valores propios": "markov",
+        "flujo máximo": "flow", "primer principio": "network_ue", "segundo principio": "system_optimum",
+        "equilibrio de wardrop": "wardrop", "precio de la anarquía": "poa", "paradoja de braess": "braess",
+        "valores propios": "markov",
         "estados absorbentes": "absorption", "transbordo": "intermodal_route",
         "conectividad algebraica": "algebraic", "asignación": "assignment", "viajante": "tsp"
     }
@@ -373,7 +390,8 @@ def _diagram(matrix, *, labels=None, directed=True, route_edges=(), title="Red d
 
 
 def build_latex_report(*, name, category, algorithm, description, input_help, matrix, results,
-                       parameters=None, row_labels=None, column_labels=None, generated_at=None, graph_matrix=None):
+                       parameters=None, row_labels=None, column_labels=None, generated_at=None, graph_matrix=None, include_version=False,
+                       additional_graphs=()):
     if not str(name).strip():
         raise ValueError("El reporte necesita un nombre.")
     when = generated_at or datetime.now()
@@ -382,7 +400,7 @@ def build_latex_report(*, name, category, algorithm, description, input_help, ma
     route_edges = _edges_in_route(results)
     doc = [
         r"\documentclass[11pt,letterpaper]{article}",
-        r"\usepackage[T1]{fontenc}", r"\usepackage[utf8]{inputenc}", r"\usepackage[spanish]{babel}",
+        r"\usepackage[T1]{fontenc}", r"\usepackage[spanish]{babel}",
         r"\usepackage{amsmath,amssymb}", r"\usepackage{geometry,booktabs,graphicx,longtable,adjustbox}",
         r"\usepackage[dvipsnames]{xcolor}", r"\usepackage{tikz}", r"\usetikzlibrary{arrows.meta,babel}",
         r"\usepackage{fancyhdr,float}", r"\geometry{letterpaper,margin=2.15cm,headheight=15pt}",
@@ -398,7 +416,7 @@ def build_latex_report(*, name, category, algorithm, description, input_help, ma
         r"{\LARGE\color{graphblue}\bfseries GraphNet Transport}\\[.3em]",
         r"{\normalsize Informe técnico de análisis de redes}\\[.35em]",
         r"{\Large\bfseries " + escape_latex(name.strip()) + r"}\\[.3em]",
-        r"{\small Versión " + escape_latex(__version__) + r"}\\[.2em]",
+        *([r"{\small Versión " + escape_latex(__version__) + r"}\\[.2em]"] if include_version else []),
         escape_latex(when.strftime("%Y-%m-%d %H:%M")) + r"\\[.2em]",
         r"{\color{graphblue}\rule{\linewidth}{1.7pt}}",
         r"\end{center}",
@@ -422,6 +440,9 @@ def build_latex_report(*, name, category, algorithm, description, input_help, ma
                            title="Red analizada y solución resaltada" if route_edges else "Grafo de entrada")
         if diagram:
             doc.extend([r"\subsection{Representación de la red}", diagram])
+    for title, extra_matrix, labels, is_directed in additional_graphs:
+        doc.extend([r"\subsection{" + escape_latex(title) + "}", _matrix_table(extra_matrix, labels, labels),
+                    _diagram(extra_matrix, labels=labels, directed=is_directed, title=title)])
     if route_edges and not (isinstance(results, dict) and 'ruta_ejemplo' in results):
         doc.extend([r"\section{Recorrido identificado}",
                     r"\begin{center}\colorbox{graphlight}{\parbox{0.91\linewidth}{\centering\large\bfseries " +

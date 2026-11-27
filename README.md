@@ -1,4 +1,4 @@
-# GraphNet Transport — versión 3.1.0
+# GraphNet Transport — versión 4.0.0
 
 **Graph Theory & Network Optimization** · Software libre · GNU GPL v3.0
 
@@ -34,7 +34,18 @@ graphnet
 
 También puede iniciarse mediante `python -m graphnet_transport`.
 
-## Novedades de la versión 3.1.0
+## Novedades de la versión 4.0.0
+
+- Constructor con matrices de adyacencia, incidencia y pesos, tabla de arcos, visualización y edición de nodos.
+- Teoría de grafos y Transporte y tránsito en áreas de trabajo independientes.
+- Asignación estática para múltiples pares OD, Wardrop UE/SO, Braess, precio de la anarquía, sensibilidad y cierres.
+- SUMO opcional, ejecución sin interfaz, asignación dinámica con `duaIterate.py`, corridas y exportaciones XML.
+- Proyectos `.graph`, reportes LaTeX y resultados exportables en CSV, GraphML, PNG y SVG.
+
+Consulte el [plan de desarrollo](docs/desarrollo-4.0.md). Para probar Braess, entre en **Transporte y tránsito → Paradoja de Braess**, cargue el ejemplo y ejecute. El tiempo medio UE pasa de **65 a 80 min** para 4,000 veh/h.
+
+## Historial de la versión 3.1.0
+
 
 - **Resultados de conectividad compactos**: densidad expresada en porcentaje, conexiones existentes y máximas, componentes conexas y tabla por vértice, con un comentario de interpretación. Los indicadores avanzados siguen accesibles en el JSON exportable; se evita repetir listas verticales en pantalla.
 - **Convención de matrices diferenciada**: en teoría de grafos, una casilla seleccionable interpreta `0` fuera de diagonal como **ausencia de conexión** (matriz de adyacencia binaria). En caminos mínimos y matrices de costos, un cero fuera de diagonal continúa representando un arco de costo cero. Una red no dirigida debe representarse con una **matriz simétrica**; se informa el error si falta el arco recíproco.
@@ -85,7 +96,7 @@ Después de pulsar **«Ejecutar cálculo»**, se habilita **«Generar informe ci
 
 El reporte incluye:
 
-- Título personalizado, nombre del cálculo y versión **3.1.0**.
+- Título personalizado, nombre del cálculo, proyecto y analista.
 - Categoría, algoritmo, instrucciones de entrada y parámetros utilizados.
 - Matriz usada para el cálculo, con etiquetas de filas/columnas.
 - Resultados reales calculados, sin sustituirlos por datos de ejemplo.
@@ -111,7 +122,7 @@ Los tests del motor y de reportes no requieren interfaz gráfica; `tests/test_gu
 
 ## Alcance
 
-Se mantienen algunas restricciones: el análisis hamiltoniano exacto se limita a 16 nodos (por su complejidad combinatoria), los diagramas TikZ se omiten cuando una red supera 16 nodos o 48 arcos, y: TSP es heurístico, Wardrop resuelve rutas paralelas (no redes generales), los archivos CSV carecen de información modal, y una matriz no conserva todas las propiedades de un multigrafo importado de GraphML. Los modelos completos VRP/CVRP y los modelos de asignación para redes generales permanecen fuera de esta entrega; no aparecen como algoritmos terminados.
+La búsqueda hamiltoniana exacta admite hasta 16 nodos, TSP utiliza una heurística y los diagramas LaTeX de redes grandes se omiten para mantener legibilidad. El modo de transporte estático emplea costos separables y no requiere SUMO. La asignación dinámica y los indicadores de microsimulación dependen de la representación física, la demanda temporal y la versión de SUMO.
 
 ## Licencia y autoría
 

@@ -1,4 +1,4 @@
-"""GraphNet Transport 3.1 — scientific GUI with concise analyses and reports."""
+"""Existing graph analyses within the GraphNet Transport desktop workspace."""
 from __future__ import annotations
 
 import csv
@@ -16,7 +16,9 @@ from PySide6.QtWidgets import (
     QMessageBox, QHeaderView, QInputDialog,
 )
 
-from . import __version__, __author__, core, reports, traversals, presentation, counting
+from . import __version__, __author__, core, reports, traversals, presentation, counting, project, graph_analysis
+from .visuals import Plot
+from .workspace_ui import Workspace, TRANSPORT_CATEGORIES
 
 # Algorithm identifiers remain stable regardless of translations or grouping.
 # Every entry has a short, algorithm-specific input instruction.
@@ -29,6 +31,7 @@ GROUPS = {
             ("Conteo de caminos de longitud k", "counting", "Elija origen, destino y longitud exacta k. Recorridos: A^k (admiten repeticiones); caminos simples: sin repetir nodos (hasta 16 vértices)."),
             ("Matrices de adyacencia y Laplaciana", "matrices", "Genere las matrices de adyacencia, grados, Laplaciana y alcanzabilidad."),
             ("Conectividad algebraica", "algebraic", "Requiere red NO dirigida. Calcula el segundo valor propio de la Laplaciana."),
+            *graph_analysis.STRUCTURAL,
         ],
     },
     "Recorridos de grafos": {
@@ -46,6 +49,7 @@ GROUPS = {
             ("Dijkstra", "dijkstra", "Indique origen y destino. Los costos no pueden ser negativos."),
             ("Bellman-Ford", "bellman-ford", "Indique origen y destino. Admite arcos negativos si no hay ciclos negativos relevantes."),
             ("Floyd-Warshall", "floyd", "Calcula distancias mínimas entre todos los pares; no necesita origen ni destino."),
+            *graph_analysis.SEARCH,
         ],
     },
     "Árboles de expansión": {
@@ -61,6 +65,7 @@ GROUPS = {
         "data": "Matriz cuadrada de capacidades: introduzca valores no negativos para cada arco.",
         "algorithms": [
             ("Flujo máximo y corte mínimo", "flow", "Indique nodo fuente y sumidero. El valor en cada celda es la capacidad del arco."),
+            *graph_analysis.FLOW,
         ],
     },
     "Optimización combinatoria": {
@@ -127,7 +132,7 @@ def as_text(value):
     return value
 
 
-class MainWindow(QMainWindow):
+class MainWindow(Workspace, QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"GraphNet Transport — v{__version__}")
@@ -140,50 +145,39 @@ class MainWindow(QMainWindow):
         self._building = False
         self._mode = None
         self._drafts = {}
-        self._init_ui()
+        self._math_results = {}
+        legacy = self._init_ui()
         self._switch_mode("graph")
         self._update_task()
+        self.initialize_workspace(legacy)
+        self._initial_payload = project.json_safe(self.project_payload())
+        self.install_scroll_filters()
         self.statusBar().showMessage(f"GraphNet Transport v{__version__} · Desarrollador: {__author__}")
 
     def _init_ui(self):
         central = QWidget()
-        self.setCentralWidget(central)
         root = QVBoxLayout(central)
-        root.setContentsMargins(14, 12, 14, 10)
-        root.setSpacing(12)
-        central.setStyleSheet("""
-            QWidget {font-family: 'Noto Sans', 'DejaVu Sans', sans-serif; font-size: 12px;}
-            QGroupBox {font-size:13px; font-weight: 650; color:#244b70; border:1px solid #d4e0ec;
-                       border-radius:8px; margin-top:13px; padding-top:13px; background:#f8fbff;}
-            QGroupBox::title {subcontrol-origin:margin; left:11px; padding:0 5px;}
-            QComboBox, QLineEdit, QSpinBox {padding:5px; border:1px solid #c2d3e2; border-radius:5px; background:white;}
-            QPushButton {background:#e9f2fa; border:1px solid #c3d8e9; border-radius:6px; padding:7px; color:#214c72;}
-            QPushButton:hover {background:#d8eafa;} QPushButton:disabled {color:#9aa7b4;}
-            QTableWidget {gridline-color:#dfebf5; alternate-background-color:#f4f9fe; selection-background-color:#b6dbee;}
-            QTextBrowser {background:white; border:1px solid #d8e4ee; border-radius:8px; padding:10px;}
-        """)
+        root.setContentsMargins(8, 6, 8, 6)
         header = QHBoxLayout()
-        title = QLabel(f"GraphNet Transport  •  v{__version__}")
-        title.setStyleSheet("font-size: 20px; font-weight: 700;")
-        header.addWidget(title)
-        header.addStretch()
         for label, callback in [
             ("Abrir CSV", self.open_csv), ("Abrir GraphML", self.open_graphml),
             ("Guardar CSV", self.save_csv), ("Guardar GraphML", self.save_graphml),
-            ("Acerca de", self.about),
+            ("Cargar ejemplo", self.load_example), ("Usar grafo del constructor", self.use_constructor_graph),
+            ("Enviar al constructor", self.send_to_constructor),
         ]:
             button = QPushButton(label)
             button.clicked.connect(callback)
             if label == "Guardar GraphML":
                 self.save_graphml_button = button
             header.addWidget(button)
+        header.addStretch()
         root.addLayout(header)
 
         splitter = QSplitter(Qt.Horizontal)
         root.addWidget(splitter)
         side = QWidget()
-        side.setMinimumWidth(310)
-        side.setMaximumWidth(410)
+        side.setMinimumWidth(235)
+        self.legacy_controls = side
         controls = QVBoxLayout(side)
         group = QGroupBox("Seleccione el tipo de cálculo")
         form = QFormLayout(group)
@@ -233,8 +227,10 @@ class MainWindow(QMainWindow):
         self.penalty = QLineEdit("5")
         self.penalty_label = QLabel("Penalización de transbordo")
         form.addRow(self.penalty_label, self.penalty)
+        self.search_limit = QSpinBox(minimum=1, maximum=100, value=20)
+        self.search_limit_label = QLabel("Límite de búsqueda")
+        form.addRow(self.search_limit_label, self.search_limit)
         self.run_button = QPushButton("▶ Ejecutar cálculo")
-        self.run_button.setStyleSheet("background: #225d8f; color: white; padding: 12px; font-weight: bold;")
         self.run_button.clicked.connect(self.calculate)
         form.addRow(self.run_button)
         controls.addWidget(group)
@@ -259,7 +255,6 @@ class MainWindow(QMainWindow):
         controls.addWidget(count_group)
         self.data_help = QLabel()
         self.data_help.setWordWrap(True)
-        self.data_help.setStyleSheet("color: #697384; padding: 6px;")
         controls.addWidget(self.data_help)
         controls.addStretch()
         splitter.addWidget(side)
@@ -276,13 +271,22 @@ class MainWindow(QMainWindow):
         self.table.itemChanged.connect(self._on_edit)
         self.paste_shortcut = QShortcut(QKeySequence.Paste, self.table)
         self.paste_shortcut.activated.connect(self.paste_matrix)
-        workspace_layout.addWidget(self.table, 3)
+        top = QSplitter(Qt.Horizontal)
+        top.addWidget(self.table)
+        self.theory_plot = Plot()
+        top.addWidget(self.theory_plot)
+        top.setSizes([420, 420])
+        workspace_layout.addWidget(top, 3)
         results_title = QHBoxLayout()
         results_title.addWidget(QLabel("Resultados"))
         results_title.addStretch()
         export_json = QPushButton("Exportar JSON")
         export_json.clicked.connect(self.export_result)
         results_title.addWidget(export_json)
+        for name, callback in (("Exportar CSV", self.export_theory_csv), ("PNG / SVG", self.export_theory_plot)):
+            button = QPushButton(name)
+            button.clicked.connect(callback)
+            results_title.addWidget(button)
         self.report_button = QPushButton("Generar informe científico (.tex)")
         self.report_button.setToolTip("Solicita un nombre y guarda un .tex en Descargas, sin sobrescribir archivos.")
         self.report_button.setEnabled(False)
@@ -305,8 +309,10 @@ class MainWindow(QMainWindow):
             widget.textChanged.connect(self._on_parameters_edit)
         self.steps.valueChanged.connect(self._on_parameters_edit)
         self.path_length.valueChanged.connect(self._on_parameters_edit)
+        self.search_limit.valueChanged.connect(self._on_parameters_edit)
         self.counting_kind.currentIndexChanged.connect(self._on_parameters_edit)
         self._on_category_changed()
+        return central
 
     def _invalidate_result(self):
         self._result = None
@@ -397,6 +403,17 @@ class MainWindow(QMainWindow):
             self.directed.setChecked(snapshot["directed"])
             self.source.setText(snapshot["rows"][0])
             self.target.setText(snapshot["rows"][-1])
+            params = snapshot.get("parameters", {})
+            for widget, key in ((self.source, "source"), (self.target, "target"),
+                                (self.demand, "demand"), (self.penalty, "penalty")):
+                if key in params:
+                    widget.setText(params[key])
+            for widget, key in ((self.steps, "steps"), (self.path_length, "length"), (self.search_limit, "limit")):
+                if key in params:
+                    widget.setValue(params[key])
+            if "zero" in params:
+                self.zero_absent.setChecked(params["zero"])
+                self.counting_kind.setCurrentIndex(params["kind"])
         finally:
             self._building = False
         self._invalidate_result()
@@ -409,15 +426,81 @@ class MainWindow(QMainWindow):
         self._mode = mode
         if mode in self._drafts:
             self._restore_draft(self._drafts[mode])
-        elif mode == "graph":
-            self._set_grid([[0,4,2,np.nan],[np.nan,0,1,5],[np.nan,np.nan,0,3],[np.nan,np.nan,np.nan,0]])
-        elif mode == "assignment":
-            self._set_grid([[4,1,3],[2,0,5],[3,2,2]])
         elif mode == "wardrop":
+            self._set_grid(np.full((2, 3), np.nan), ["Tiempo libre aᵢ", "Pendiente bᵢ"], ["Ruta 1", "Ruta 2", "Ruta 3"])
+        else:
+            n = 2 if mode == "markov" else 4
+            self._set_grid(np.full((n, n), np.nan))
+        self._invalidate_result()
+
+    def load_example(self):
+        if self._mode == "graph":
+            self.set_matrix([[0,4,2,np.nan],[np.nan,0,1,5],[np.nan,np.nan,0,3],[np.nan,np.nan,np.nan,0]])
+        elif self._mode == "assignment":
+            self._set_grid([[4,1,3],[2,0,5],[3,2,2]])
+        elif self._mode == "wardrop":
             self._set_grid([[10,12,15],[1,0.5,0.25]], ["Tiempo libre aᵢ", "Pendiente bᵢ"], ["Ruta 1", "Ruta 2", "Ruta 3"])
         else:
             self._set_grid([[0.8,0.2],[0.1,0.9]])
-        self._invalidate_result()
+
+    def filter_categories(self, transport):
+        include = [key for key in GROUPS if (key in TRANSPORT_CATEGORIES) == transport]
+        previous = self.category.currentText()
+        self.category.blockSignals(True)
+        self.category.clear()
+        self.category.addItems(include)
+        if previous in include:
+            self.category.setCurrentText(previous)
+        self.category.blockSignals(False)
+        self._on_category_changed()
+
+    def use_constructor_graph(self):
+        if not self.graph_editor.apply_pending():
+            return
+        if self._mode != "graph":
+            category = "Redes intermodales" if self.selector.currentIndex() == 2 else "Estructura y matrices"
+            self.category.setCurrentText(category)
+        graph = project.graph_view(self.graph_editor.graph.copy())
+        matrix, labels = core.graph_to_matrix(graph)
+        self._building = True
+        self.directed.setChecked(graph.is_directed())
+        self._building = False
+        self._graph = graph
+        self.set_matrix(matrix, labels, preserve_graph=True)
+        self.theory_plot.network([graph])
+
+    def send_to_constructor(self):
+        if self._mode == "graph":
+            def send():
+                graph = self.current_graph()
+                self.graph_editor.set_graph(graph)
+                self.open_module(1, 0)
+            self._action(send)
+
+    def math_state(self):
+        drafts = {**self._drafts, self._mode: self._snapshot_grid()}
+        encoded = {}
+        for key, value in drafts.items():
+            encoded[key] = {**value, "graph": project.encode_graph(value["graph"]) if value["graph"] is not None else None}
+        return {"category": self.category.currentText(), "task": self.task.currentText(), "drafts": encoded,
+                "results": self._math_results}
+
+    def restore_math_state(self, state):
+        drafts = {}
+        for key, value in state.get("drafts", {}).items():
+            data = value.copy()
+            if data["graph"] is not None:
+                data["graph"] = project.graph_view(project.decode_graph(data["graph"]))
+            drafts[key] = data
+        for category in GROUPS:
+            if self.category.findText(category) < 0:
+                self.category.addItem(category)
+        self.category.setCurrentText(state.get("category", next(iter(GROUPS))))
+        self.task.setCurrentText(state.get("task", self.task.currentText()))
+        self._drafts = drafts
+        if self._mode in drafts:
+            self._restore_draft(drafts[self._mode])
+        self._math_results = state.get("results", {}).copy()
 
     def _update_task(self, *_):
         action = self.task.currentData()
@@ -435,12 +518,15 @@ class MainWindow(QMainWindow):
             "assignment": "Matriz de costos: filas = agentes, columnas = tareas. Ctrl+V para pegar.",
             "wardrop": "Matriz de rutas paralelas: fila 1 = aᵢ; fila 2 = bᵢ. Ctrl+V para pegar.",
         }[mode])
-        show_source = action in ("dijkstra", "bellman-ford", "flow", "intermodal_route", "markov", "tsp", "counting")
-        show_target = action in ("dijkstra", "bellman-ford", "flow", "intermodal_route", "counting")
+        show_source = action in ("dijkstra", "bellman-ford", "flow", "intermodal_route", "markov", "tsp", "counting",
+                                 "astar", "bfs", "dfs", "alternatives", "edmonds-karp", "ford-fulkerson")
+        show_target = action in ("dijkstra", "bellman-ford", "flow", "intermodal_route", "counting",
+                                 "astar", "alternatives", "edmonds-karp", "ford-fulkerson")
         for label, widget, visible in [
             (self.source_label, self.source, show_source),
             (self.target_label, self.target, show_target),
             (self.steps_label, self.steps, action == "markov"),
+            (self.search_limit_label, self.search_limit, action in ("hamilton", "alternatives", "cycles")),
             (self.path_length_label, self.path_length, action == "counting"),
             (self.counting_kind_label, self.counting_kind, action == "counting"),
             (self.demand_label, self.demand, action == "wardrop"),
@@ -604,7 +690,8 @@ class MainWindow(QMainWindow):
         params = {}
         if action in ("dijkstra", "bellman-ford", "flow", "intermodal_route", "tsp", "markov", "counting"):
             params["Origen / estado inicial"] = self.source.text().strip()
-        if action in ("dijkstra", "bellman-ford", "flow", "intermodal_route", "counting"):
+        if action in ("dijkstra", "bellman-ford", "flow", "intermodal_route", "counting",
+                                 "astar", "alternatives", "edmonds-karp", "ford-fulkerson"):
             params["Destino"] = self.target.text().strip()
         if action == "markov":
             params["Pasos"] = self.steps.value()
@@ -620,7 +707,9 @@ class MainWindow(QMainWindow):
             if action in ("metrics", "matrices", "algebraic", "counting", "euler", "hamilton"):
                 params["Ceros fuera de diagonal"] = ("Sin conexión" if self.zero_absent.isChecked()
                                                         else "Arcos válidos de peso cero")
-        return params
+        if action in ("hamilton", "alternatives", "cycles"):
+            params["Límite de búsqueda"] = self.search_limit.value()
+        return {**self.project_metadata(), **params}
 
     def calculate(self):
         def run():
@@ -649,14 +738,21 @@ class MainWindow(QMainWindow):
                 elif action in ("dijkstra", "bellman-ford"): result = core.shortest_path(G, src, tgt, action)
                 elif action == "floyd": result = core.all_pairs(G)
                 elif action == "euler": result = traversals.euler_analysis(G)
-                elif action == "hamilton": result = traversals.hamilton_analysis(G)
+                elif action == "hamilton": result = traversals.hamilton_analysis(G, min(16, self.search_limit.value()))
                 elif action in ("kruskal", "prim"): result = core.spanning_tree(G, action)
                 elif action == "flow": result = core.maximum_flow(G, src, tgt)
                 elif action == "tsp": result = core.approximate_tsp(G, src if src in G else None)
                 elif action == "multimodal": result = core.multimodal_summary(G)
                 elif action == "intermodal_route": result = core.intermodal_shortest_path(G, src, tgt, float(self.penalty.text()))
-                else: raise ValueError("Operación no implementada.")
+                else: result = graph_analysis.run(G, action, src, tgt, self.search_limit.value())
+                route = result.get("ruta") or result.get("recorrido") or result.get("ruta_ejemplo") or []
+                highlighted = set(zip(route, route[1:])) | {tuple(edge) for edge in result.get("arcos visitados", [])}
+                rows = [{"arco": d.get("id", key), "centralidad": result["intermediación"].get(v, 0)}
+                        for u, v, key, d in project.graph_edges(G)] if action == "centralities" else None
+                self.theory_plot.network([G], results=[rows] if rows else None, highlighted=highlighted,
+                                         indicator="centralidad")
             self._result = as_text(result)
+            self._math_results[self.task.currentText()] = self._result
             report_matrix = matrix.copy()
             if self._mode == "graph" and action in ("metrics", "matrices", "algebraic", "counting", "euler", "hamilton"):
                 # Make the report's diagram use the same edge set as the engine.
@@ -674,7 +770,8 @@ class MainWindow(QMainWindow):
                 "results": self._result,
             }
             self.report_button.setEnabled(True)
-            self.output.setHtml(presentation.render_result(self.category.currentText(), self.task.currentText(), self._result))
+            self.output.setHtml(presentation.render_result(self.category.currentText(), self.task.currentText(),
+                                                           self._result, dark=self.theory_plot.dark))
             self.statusBar().showMessage(f"Cálculo completado: {self.task.currentText()}", 7000)
         self._action(run)
 

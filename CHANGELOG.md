@@ -1,5 +1,14 @@
 # Registro de cambios
 
+## 4.0.0
+
+- Áreas de teoría de grafos y transporte, inicio sin ejemplos y modos claro y oscuro.
+- Constructor de grafos y escenarios con guardado nativo, matrices de incidencia, lazos y arcos paralelos.
+- Wardrop UE/SO, precio de la anarquía, Braess, asignación estática, sensibilidad, cierres y corte mínimo.
+- Adaptador SUMO para redes físicas, corridas reproducibles, DUA, métricas y exportación XML.
+- Visualización, exportación de resultados e informes contextualizados sin `inputenc`.
+
+
 ## 3.1.0 — 2026-10-16
 
 - Corregida la interpretación de ceros en matrices de adyacencia: un 0 indica ausencia de conexión, con modo seleccionable para preservar arcos de peso cero.

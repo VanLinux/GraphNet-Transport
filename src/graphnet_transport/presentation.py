@@ -9,7 +9,7 @@ HIGHLIGHTS = {"costo", "costo_generalizado", "flujo_maximo", "corte_minimo", "la
               "lambda_1", "tiempo_equilibrio", "nodos", "arcos", "euleriano", "hamiltoniano",
               "camino_euleriano", "camino_hamiltoniano", "tipo", "determinado", "total"}
 STYLE = """<style>
-body {font-family:'DejaVu Sans',sans-serif;color:#213349;background:#fff;font-size:12px;}
+body {font-family:'CMU Serif','Latin Modern Roman',serif;color:#213349;background:#fff;font-size:12px;}
 h2 {color:#173e62;font-size:19px;margin:3px 0;} h3 {color:#26455f;font-size:14px;margin:10px 0 5px;}
 p {margin:5px 0;} .muted {color:#67798c;} .card {background:#eef5fc;padding:9px;margin:4px 0;}
 .big {font-size:18px;font-weight:bold;color:#12577e;} .good {color:#097b60;font-weight:bold;}
@@ -66,6 +66,9 @@ def _render(value, *, level=0):
     if isinstance(value, (list, tuple)):
         if not value:
             return '<span class="muted">Sin elementos</span>'
+        if all(isinstance(row, dict) and all(not isinstance(v, dict) for v in row.values()) for row in value):
+            columns = list(dict.fromkeys(k for row in value for k in row))
+            return _table([_nice(k) for k in columns], ([row.get(k) for k in columns] for row in value[:60]))
         if all(isinstance(row, (list, tuple)) for row in value):
             if len(value) <= 60 and max(map(len, value)) <= 32:
                 return _table([str(i+1) for i in range(max(map(len, value)))], value)
@@ -130,16 +133,26 @@ def _count_html(result):
             '<div class="note">'+escape(result['interpretacion'])+'</div>')
 
 
-def render_result(category: str, algorithm: str, result: dict) -> str:
+def render_result(category: str, algorithm: str, result: dict, *, dark=False) -> str:
+    style = STYLE
+    if dark:
+        style = STYLE + """<style>
+        body {background:#282828;color:#ebdbb2;}
+        h2,h3,.big,.good,.station,.arrow {color:#8ecdbb;}
+        .muted {color:#bdae93;}
+        .card,.note,th,tr.alt {background:#3d3a34;}
+        th {color:#ebdbb2;}
+        th,td {border-color:#665c54;}
+        </style>"""
     if not isinstance(result, dict):
         result = {'resultado': result}
     headline = '<h2>'+escape(algorithm)+'</h2><p class="muted">'+escape(category)+'</p>'
     if category == 'Estructura y matrices' and 'densidad' in result and 'grado' in result:
-        return STYLE + headline + _metrics_html(result)
+        return style + headline + _metrics_html(result)
     if 'longitud' in result and 'total' in result and 'ruta_ejemplo' in result:
-        return STYLE + headline + _count_html(result)
+        return style + headline + _count_html(result)
     cards = ''.join('<div class="card"><b>'+escape(_nice(k))+':</b> <span class="big">'+_cell(v)+'</span></div>'
                     for k, v in result.items() if k in HIGHLIGHTS and not isinstance(v, (list, dict)))
     route = next((result.get(k) for k in ROUTE_KEYS if isinstance(result.get(k), list) and result.get(k)), None)
     details = {k: v for k, v in result.items() if k not in HIGHLIGHTS and k not in ROUTE_KEYS}
-    return STYLE + headline + cards + _route_html(route) + ('<h3>Detalle</h3>'+_render(details) if details else '')
+    return style + headline + cards + _route_html(route) + ('<h3>Detalle</h3>'+_render(details) if details else '')
