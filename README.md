@@ -1,4 +1,4 @@
-# GraphNet Transport — versión 4.0.2
+# GraphNet Transport — versión 4.0.3
 
 **Graph Theory & Network Optimization** · Software libre · GNU GPL v3.0
 
@@ -34,7 +34,16 @@ graphnet
 
 También puede iniciarse mediante `python -m graphnet_transport`.
 
-## Novedades de la versión 4.0.2
+## Novedades de la versión 4.0.3
+
+- Las herramientas admiten captura directa. **Proyecto → Datos del proyecto** concentra la información administrativa y la preparación opcional.
+- **Transporte y tránsito** permite editar redes del ejercicio, introducir la demanda OD en tablas, resolver Wardrop por rutas y comparar las redes original y modificada de Braess sin publicarlas como escenarios.
+- **Microsimulación** permite seleccionar y editar la red vial y configurar duración, precalentamiento, corridas, semillas y asignación dinámica mediante formularios.
+- **Plantillas** reúne archivos de ejemplo para consultar, copiar, descargar o cargar. La biblioteca funciona sin conexión y permite descargar una copia ZIP con su referencia.
+
+Consulta [el flujo de trabajo, catálogo y convenciones](docs/uso-4.0.3.md).
+
+## Novedades históricas de la versión 4.0.2
 
 Desde **Inicio y alcance → Preparar proyecto** se pueden ingresar el nombre y el analista, importar la red y cargar demanda OD para el análisis estático y para SUMO. Los datos se incorporan al proyecto al pulsar **Aceptar**.
 

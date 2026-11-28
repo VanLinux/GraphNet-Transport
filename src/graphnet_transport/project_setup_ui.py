@@ -5,13 +5,15 @@ from xml.etree.ElementTree import ParseError
 import networkx as nx
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QPlainTextEdit, QPushButton,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QPushButton,
     QTabWidget, QVBoxLayout, QWidget,
 )
 
-from . import core, project
-from .graph_editor import graph_from_matrix
-from .transport_ui import parse_demand
+from . import project
+from .graph_editor import edit_graph
+from .network_io import graph_from_file, graph_from_matrix
+from .tabular import CsvTable
+from .traffic_input import OD_HEADERS, demand_records
 
 
 class ProjectSetupDialog(QDialog):
@@ -49,7 +51,7 @@ class ProjectSetupDialog(QDialog):
         options.addRow(self.directed)
         network_layout.addLayout(options)
         imports = QHBoxLayout()
-        for label, callback in (("Importar matriz CSV…", self.import_matrix), ("Importar GraphML…", self.import_graphml)):
+        for label, callback in (("Importar matriz CSV…", self.import_matrix), ("Importar red…", self.import_graphml), ("Editar a mano…", self.edit_manually)):
             button = QPushButton(label)
             button.clicked.connect(callback)
             imports.addWidget(button)
@@ -82,8 +84,11 @@ class ProjectSetupDialog(QDialog):
             for field, original in ((mode, page.demand_mode), (units, page.demand_units)):
                 field.addItems([original.itemText(i) for i in range(original.count())])
                 field.setCurrentText(original.currentText())
-            editor = QPlainTextEdit(page.demand.toPlainText())
-            editor.setPlaceholderText(page.demand.placeholderText())
+            editor = CsvTable(OD_HEADERS[mode.currentText()], variable=True)
+            editor.variable = mode.currentText() == "Matriz OD con encabezados"
+            editor.column_button.setVisible(editor.variable)
+            editor.setPlainText(page.demand.toPlainText())
+            mode.currentTextChanged.connect(lambda selected, table=editor: self.change_demand_format(table, selected))
             form.addRow("Formato", mode)
             form.addRow("Unidad", units)
             form.addRow("Datos OD", editor)
@@ -116,7 +121,7 @@ class ProjectSetupDialog(QDialog):
             inputs = self.demand_inputs(key)
             if inputs != self.original_demand[key] and inputs["demand"].strip():
                 try:
-                    parse_demand(inputs["demand"], inputs["demand_mode"], inputs["demand_units"])
+                    demand_records(inputs["demand"], inputs["demand_mode"], inputs["demand_units"])
                 except (ValueError, OverflowError) as exc:
                     self.status.setText(f"{label} · {exc}")
                     return
@@ -145,22 +150,37 @@ class ProjectSetupDialog(QDialog):
                 self.status.setText(str(exc))
 
     def import_graphml(self):
-        filename, _ = QFileDialog.getOpenFileName(self, "Importar GraphML", "", "GraphML (*.graphml)")
+        filename, _ = QFileDialog.getOpenFileName(self, "Importar red", "", "Redes (*.graph *.graphml)")
         if filename:
             try:
-                graph = core.load_graphml(filename)
-                graph.graph.setdefault("name", Path(filename).stem)
-                self.set_graph(project.normalize(graph))
+                self.set_graph(graph_from_file(filename))
             except (OSError, ValueError, ParseError, nx.NetworkXException) as exc:
                 self.status.setText(str(exc))
+
+    def edit_manually(self):
+        graph = edit_graph(self, self.graph, "Editar red del proyecto",
+                           prepare=self.parent().install_scroll_filters, kind=self.matrix_kind.currentText())
+        if graph is not None:
+            self.set_graph(graph)
+
+    @staticmethod
+    def change_demand_format(editor, mode):
+        rows = editor.rows()
+        editor.headers = OD_HEADERS[mode]
+        editor.variable = mode == "Matriz OD con encabezados"
+        editor.column_button.setVisible(editor.variable)
+        editor.set_rows(rows)
 
     def import_demand(self, editor):
         filename, _ = QFileDialog.getOpenFileName(self, "Importar demanda", "", "CSV (*.csv)")
         if filename:
             try:
-                editor.setPlainText(Path(filename).read_text(encoding="utf-8-sig"))
+                mode, units, _ = next(fields for fields in self.demand_fields.values() if fields[2] is editor)
+                text = Path(filename).read_text(encoding="utf-8-sig")
+                demand_records(text, mode.currentText(), units.currentText())
+                editor.setPlainText(text)
                 self.status.clear()
-            except (OSError, UnicodeError) as exc:
+            except (OSError, ValueError) as exc:
                 self.status.setText(str(exc))
 
     def refresh_sources(self):

@@ -13,13 +13,18 @@ from threading import Event
 
 import networkx as nx
 import numpy as np
-from PySide6.QtCore import QSettings, QSignalBlocker, QThread, QTimer, Qt, Signal
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QMenu,
-                               QLabel, QLineEdit, QPlainTextEdit, QPushButton, QScrollArea, QSplitter,
+from PySide6.QtCore import QEvent, QSettings, QSignalBlocker, QThread, QTimer, Qt, Signal
+from PySide6.QtWidgets import (QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QMenu,
+                               QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSplitter,
                                QTabWidget, QTextBrowser, QToolButton, QVBoxLayout, QWidget)
 
 from . import core, experiments, presentation, project, reports, sumo_adapter, transport
-from .graph_editor import fill, matrix_text, number
+from .csv_io import number
+from .graph_editor import edit_graph
+from .simulation_ui import SimulationForm
+from .tabular import CsvTable
+from .traffic_input import (OD_HEADERS, PARALLEL_HEADERS, demand_records as parse_demand, fixed_rows,
+                            parallel_csv, parallel_graph, parallel_rows)
 from .visuals import Plot
 
 MODES = ("Primer principio de Wardrop (UE)", "Segundo principio de Wardrop (SO)", "Precio de la anarquía",
@@ -55,41 +60,18 @@ def _button(label, handler):
     return button
 
 
-def _rows(text, width):
-    delimiter = "\t" if "\t" in text else ";" if ";" in text else ","
-    data = []
-    for raw in csv.reader(io.StringIO(text), delimiter=delimiter):
-        if not any(s.strip() for s in raw):
-            continue
-        if len(raw) != width:
-            raise ValueError(f"Se esperan {width} columnas por fila.")
-        data.append([s.strip() for s in raw])
-    return data
-
-
-def parse_demand(text, mode, units):
-    unit_factor = 60 if units == "veh/min" else 1
-    if mode == "Matriz OD con encabezados":
-        delimiter = "\t" if "\t" in text else ";" if ";" in text else ","
-        rows = list(csv.reader(io.StringIO(text), delimiter=delimiter))
-        if len(rows) < 2 or len(rows[0]) < 2 or any(len(row) != len(rows[0]) for row in rows):
-            raise ValueError("La matriz OD requiere encabezados de nodos y celdas de demanda.")
-        records = [(row[0].strip(), v.strip(), number(q.strip()))
-                   for row in rows[1:] for v, q in zip(rows[0][1:], row[1:]) if q.strip()]
-    elif mode == "Intervalos SUMO":
-        return [(u, v, number(a), number(b), number(q) * unit_factor) for u, v, a, b, q in _rows(text, 5)]
-    else:
-        records = [(u, v, number(q)) for u, v, q in _rows(text, 3)]
-    result = {}
-    for u, v, q in records:
-        result[u, v] = result.get((u, v), 0) + transport.finite(q * unit_factor, "Demanda")
-    return result
-
-
 class TransportPage(QWidget):
-    def __init__(self, editor, status, metadata, *, configure_sumo=None):
+    scenarios_changed = Signal()
+
+    def __init__(self, editor, status, metadata, *, configure_sumo=None, show_template=None, prepare_dialog=None, ask_report=None):
         super().__init__()
         self.editor, self.status, self.metadata = editor, status, metadata
+        self.show_template = show_template
+        self.prepare_dialog = prepare_dialog
+        self.ask_report = ask_report
+        self.local_graph = None
+        self.local_original = None
+        self.od_drafts = {}
         self.scenarios = {}
         self.saved = {}
         self.result = None
@@ -107,45 +89,36 @@ class TransportPage(QWidget):
         form.addRow("Tipo de microsimulación", self.simulation_method)
         self.network_source = QComboBox()
         self.network_source.addItem("Red activa del constructor")
-        form.addRow("Red a microsimular", self.network_source)
+        self.network_source.addItem("Red del ejercicio", "local")
+        form.addRow("Red del ejercicio", self.network_source)
+        self.edit_network_button = _button("Editar red del ejercicio…", self.edit_network)
+        form.addRow(self.edit_network_button)
         self.guide = QLabel()
         self.guide.setWordWrap(True)
         form.addRow(self.guide)
         self.input = QComboBox()
-        self.input.addItems(["Red del constructor", "Rutas paralelas afines"])
+        self.input.addItems(["Red del constructor", "Rutas paralelas"])
         form.addRow("Datos del ejercicio", self.input)
         self.reference = QComboBox()
         form.addRow("Escenario original", self.reference)
+        self.original_button = _button("Editar red original…", lambda: self.edit_network(original=True))
+        self.copy_original_button = _button("Copiar original a modificada", self.copy_original)
+        form.addRow(self.original_button)
+        form.addRow(self.copy_original_button)
         self.methods = QComboBox()
         self.methods.addItems(["Frank-Wolfe", "MSA"])
-        form.addRow("Método", self.methods)
         self.tolerance = QLineEdit("1e-8")
-        form.addRow("Tolerancia", self.tolerance)
         self.criterion = QComboBox()
         self.criterion.addItem("Brecha relativa", "relative")
         self.criterion.addItem("Brecha absoluta", "absolute")
-        form.addRow("Convergencia", self.criterion)
         self.iterations = QLineEdit("800")
-        form.addRow("Máx. iteraciones", self.iterations)
         self.vot = QLineEdit("0")
-        form.addRow("Valor del tiempo [mon./h]", self.vot)
         self.limit = QLineEdit("20")
-        form.addRow("Límite / incrementos", self.limit)
         self.combinations = QLineEdit("1")
-        form.addRow("Arcos por combinación", self.combinations)
         self.dimension = QComboBox()
         self.dimension.addItems(["Factor de demanda", *experiments.DIMENSIONS])
-        form.addRow("Variable de sensibilidad", self.dimension)
         self.arc = QLineEdit()
-        form.addRow("Arco (ID)", self.arc)
         self.values = QLineEdit("0.5; 0.75; 1; 1.25; 1.5")
-        form.addRow("Valores separados por ;", self.values)
-        self.demand = QPlainTextEdit()
-        self.demand.setPlaceholderText(
-            "Origen, destino, demanda\nPor intervalo: origen, destino, inicio [s], fin [s], demanda"
-            if self.simulation else "Origen, destino, demanda")
-        self.demand.setMaximumHeight(105)
-        form.addRow("Pares OD", self.demand)
         self.demand_mode = QComboBox()
         self.demand_mode.addItems(["Lista OD", "Matriz OD con encabezados"])
         if self.simulation:
@@ -154,29 +127,62 @@ class TransportPage(QWidget):
         self.demand_units = QComboBox()
         self.demand_units.addItems(["veh/h", "veh/min"])
         form.addRow("Unidad de entrada OD", self.demand_units)
+        self._demand_format = self.demand_mode.currentText()
+        self.demand = CsvTable(OD_HEADERS[self._demand_format], variable=True, on_error=self.error)
+        form.addRow("Pares OD", self.demand)
+        self.od_help = QLabel(wordWrap=True)
+        form.addRow(self.od_help)
+        self.demand_mode.currentTextChanged.connect(self.change_demand_format)
+        self.change_demand_format(self._demand_format)
         od_files = QToolButton(text="Archivos OD", popupMode=QToolButton.ToolButtonPopupMode.InstantPopup)
         od_menu = QMenu(od_files)
         od_menu.addAction("Importar OD", self.import_demand)
         od_menu.addAction("Exportar OD", self.export_demand)
+        if self.show_template:
+            od_menu.addAction("Ver plantilla", lambda: self.show_template(self.demand_template()))
         od_files.setMenu(od_menu)
         form.addRow(od_files)
-        self.routes = QPlainTextEdit()
-        self.routes.setPlaceholderText("Origen, destino, idArco1 idArco2 ...")
-        self.routes.setMaximumHeight(90)
-        form.addRow("Rutas permitidas", self.routes)
-        self.parallel = QPlainTextEdit()
-        self.parallel.setPlaceholderText("Cada columna es una ruta. Fila 1: tiempo libre [min]. Fila 2: pendiente.")
-        self.parallel.setMaximumHeight(90)
-        form.addRow("Matriz 2 × rutas", self.parallel)
+        self.routes = CsvTable(("Origen", "Destino", "IDs de arcos en orden"), on_error=self.error)
+        self.routes.setToolTip("Introduce los IDs de los arcos de la ruta separados por espacios.")
+        form.addRow("Rutas permitidas (opcional)", self.routes)
+        self.parallel = CsvTable(PARALLEL_HEADERS, on_error=self.error)
+        self.parallel.setToolTip("Modelos: constante, afín, potencial, BPR o personalizada. t₀ se expresa en minutos.")
+        form.addRow("Funciones por ruta", self.parallel)
         self.parallel_demand = QLineEdit()
-        form.addRow("Demanda [veh/h]", self.parallel_demand)
-        self.sumo_parameters = QPlainTextEdit(json.dumps(asdict(sumo_adapter.Simulation()), indent=2, ensure_ascii=False))
-        self.sumo_parameters.setMaximumHeight(200)
-        form.addRow("Configuración SUMO", self.sumo_parameters)
+        form.addRow("Demanda total", self.parallel_demand)
+        self.parallel_units = QComboBox()
+        self.parallel_units.addItems(["veh/h", "veh/min"])
+        form.addRow("Unidad de demanda", self.parallel_units)
+        parallel_files = QToolButton(text="Archivos de rutas", popupMode=QToolButton.ToolButtonPopupMode.InstantPopup)
+        parallel_menu = QMenu(parallel_files)
+        parallel_menu.addAction("Importar rutas CSV…", self.import_parallel)
+        parallel_menu.addAction("Exportar rutas CSV…", self.export_parallel)
+        if self.show_template:
+            parallel_menu.addAction("Ver plantilla", lambda: self.show_template("wardrop-so" if self.mode.currentText() == MODES[1] else "wardrop-ue"))
+        parallel_files.setMenu(parallel_menu)
+        form.addRow(parallel_files)
+        self.parallel_files = parallel_files
+        form.addRow("Método", self.methods)
+        form.addRow("Tolerancia", self.tolerance)
+        form.addRow("Convergencia", self.criterion)
+        form.addRow("Máx. iteraciones", self.iterations)
+        form.addRow("Valor del tiempo [mon./h]", self.vot)
+        form.addRow("Límite / incrementos", self.limit)
+        form.addRow("Arcos por combinación", self.combinations)
+        form.addRow("Variable de sensibilidad", self.dimension)
+        form.addRow("Arco (ID)", self.arc)
+        form.addRow("Valores separados por ;", self.values)
+        self.sumo_parameters = SimulationForm() if self.simulation else None
+        if self.simulation:
+            self.sumo_parameters.set_dynamic(False)
+            self.simulation_method.currentIndexChanged.connect(lambda index: self.sumo_parameters.set_dynamic(index != 0))
+            form.addRow("Parámetros SUMO", self.sumo_parameters)
         sumo_tools = QToolButton(text="Herramientas SUMO", popupMode=QToolButton.ToolButtonPopupMode.InstantPopup)
         sumo_menu = QMenu(sumo_tools)
         if self.simulation:
             sumo_menu.addAction("Configurar SUMO…", configure_sumo)
+        if self.simulation and self.show_template:
+            sumo_menu.addAction("Ver plantilla de red SUMO", lambda: self.show_template("red-sumo"))
         sumo_menu.addAction("Comprobar SUMO", self.check_sumo)
         sumo_menu.addAction("Abrir SUMO-GUI", self.sumo_gui)
         sumo_tools.setMenu(sumo_menu)
@@ -270,6 +276,8 @@ class TransportPage(QWidget):
         self.splitter.setSizes([360, 640])
         root.addWidget(self.splitter)
         self.form = form
+        self.controls_viewport = scroll.viewport()
+        self.controls_viewport.installEventFilter(self)
         self.od_actions = od_files
         self.sumo_actions = sumo_tools
         self.mode.currentIndexChanged.connect(self.update_form)
@@ -280,6 +288,14 @@ class TransportPage(QWidget):
         self.update_form()
         self.update_network()
         self.initial_inputs = self.state()
+
+    def eventFilter(self, watched, event):
+        if watched is self.controls_viewport and event.type() == QEvent.Type.Resize:
+            policy = (QFormLayout.RowWrapPolicy.WrapAllRows if event.size().width() < 320
+                      else QFormLayout.RowWrapPolicy.WrapLongRows)
+            if self.form.rowWrapPolicy() != policy:
+                self.form.setRowWrapPolicy(policy)
+        return super().eventFilter(watched, event)
 
     def error(self, exc):
         self.log.appendPlainText(str(exc))
@@ -302,13 +318,18 @@ class TransportPage(QWidget):
             "Funciones de costo": "Grafica el costo de los arcos de la red activa entre cero y la demanda total.",
             SETTINGS: "Elija una red y el tipo de microsimulación. Use los valores predeterminados para estimar la geometría que falte.",
         }
+        if mode == MODES[3]:
+            info[mode] = "Edita la original, copia esa red como modificada y cambia sus arcos. También puedes elegir un escenario guardado."
         self.guide.setText(info.get(mode, "Asigna la demanda a partir de caminos de menor costo."))
+        self.edit_network_button.setText("Editar red modificada…" if mode == MODES[3] else "Editar red del ejercicio…")
         self.run_button.setProperty("advanced", simulation)
         self.run_button.style().unpolish(self.run_button)
         self.run_button.style().polish(self.run_button)
         self.run_button.setText("Ejecutar SUMO" if simulation else "Ejecutar análisis")
         for widget, visible in ((self.mode, not simulation), (self.simulation_method, simulation),
-                                (self.network_source, simulation), (self.input, mode in MODES[:3]), (self.reference, mode in SCENARIOS),
+                                (self.network_source, not parallel), (self.edit_network_button, not parallel),
+                                (self.input, mode in MODES[:3]), (self.reference, mode in SCENARIOS),
+                                (self.original_button, mode == MODES[3]), (self.copy_original_button, mode == MODES[3]),
                                 (self.methods, mode not in {SETTINGS, *MODES[5:7], *MODES[9:11]}),
                                 (self.tolerance, not simulation and mode not in MODES[5:7] and mode not in MODES[9:11]),
                                 (self.criterion, not simulation and mode not in MODES[5:7] and mode not in MODES[9:11]),
@@ -317,15 +338,79 @@ class TransportPage(QWidget):
                                 (self.combinations, mode == MODES[4]), (self.dimension, mode == MODES[7]),
                                 (self.arc, mode == MODES[7]), (self.values, mode == MODES[7]), (self.demand, not parallel),
                                 (self.demand_mode, not parallel), (self.demand_units, not parallel),
-                                (self.od_actions, not parallel),
+                                (self.od_actions, not parallel), (self.od_help, not parallel),
                                 (self.routes, mode in MODES[:3] and not parallel), (self.parallel, parallel),
-                                (self.parallel_demand, parallel), (self.sumo_parameters, simulation),
-                                (self.sumo_actions, simulation)):
+                                (self.parallel_demand, parallel), (self.parallel_units, parallel),
+                                (self.parallel_files, parallel), (self.sumo_actions, simulation)):
             self.form.setRowVisible(widget, visible)
 
     def selected_network(self):
-        source = self.network_source.currentData() if self.simulation else None
+        source = self.network_source.currentData()
+        if source == "local":
+            return project.decode_graph(self.local_graph) if self.local_graph is not None else nx.MultiDiGraph()
         return self.editor.graph if source is None else project.decode_graph(source)
+
+    def original_network(self):
+        scenario = self.scenarios.get(self.reference.currentText())
+        if scenario is not None:
+            return project.decode_graph(scenario["graph"])
+        if self.local_original is not None:
+            return project.decode_graph(self.local_original)
+        return None
+
+    def edit_network(self, *, original=False):
+        source = self.original_network() if original else self.selected_network()
+        if source is None:
+            source = self.editor.graph
+        title = "Red original del ejercicio" if original else "Red del ejercicio"
+        kind = None if self.simulation else "Pesos"
+        edited = edit_graph(self, source, title, prepare=self.prepare_dialog, kind=kind)
+        if edited is None:
+            return
+        payload = project.encode_graph(edited)
+        if original:
+            self.local_original = payload
+            self.refresh_scenarios()
+            self.reference.setCurrentIndex(0)
+        else:
+            self.local_graph = payload
+            self.network_source.setCurrentIndex(1)
+        self.set_result(None, None)
+        self.status("Red del ejercicio actualizada", 5000)
+
+    def copy_original(self):
+        original = self.original_network()
+        if original is None:
+            self.error("Define primero la red original o selecciona un escenario guardado.")
+            return
+        if self.local_graph is not None and QMessageBox.question(
+            self, "Copiar red", "¿Reemplazar la red modificada del ejercicio con una copia de la original?",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        original.graph["name"] = "Red modificada"
+        self.local_graph = project.encode_graph(original)
+        self.network_source.setCurrentIndex(1)
+        self.set_result(None, None)
+
+    def demand_template(self):
+        return {"Lista OD": "lista-od", "Matriz OD con encabezados": "matriz-od", "Intervalos SUMO": "intervalos-sumo"}[
+            self.demand_mode.currentText()]
+
+    def change_demand_format(self, mode, *, save_current=True):
+        if save_current:
+            self.od_drafts[self._demand_format] = self.demand.toPlainText()
+        self._demand_format = mode
+        self.demand.headers = OD_HEADERS[mode]
+        self.demand.variable = mode == "Matriz OD con encabezados"
+        if hasattr(self.demand, "column_button"):
+            self.demand.column_button.setVisible(self.demand.variable)
+        self.demand.setPlainText(self.od_drafts.get(mode, ""))
+        guidance = {
+            "Lista OD": "Una fila por par OD. CSV sin encabezados: O,D,400.",
+            "Matriz OD con encabezados": "Primera fila: destinos. Primera columna: orígenes. Deja vacía la esquina superior izquierda.",
+            "Intervalos SUMO": "Cada fila indica origen, destino, inicio y fin en segundos, y tasa de demanda.",
+        }
+        self.od_help.setText(guidance[mode])
 
     def update_network(self):
         if self.result is None:
@@ -334,7 +419,7 @@ class TransportPage(QWidget):
     def refresh_scenarios(self):
         name = self.reference.currentText()
         self.reference.clear()
-        self.reference.addItem("Seleccione un escenario")
+        self.reference.addItem("Original del ejercicio" if self.local_original else "Seleccione un escenario")
         self.reference.addItems(self.scenarios)
         if name in self.scenarios:
             self.reference.setCurrentText(name)
@@ -344,6 +429,7 @@ class TransportPage(QWidget):
         with QSignalBlocker(self.network_source):
             self.network_source.clear()
             self.network_source.addItem("Red activa del constructor")
+            self.network_source.addItem("Red del ejercicio", "local")
             for name, graph in graphs.items():
                 self.network_source.addItem(f"Grafo · {name}", graph)
             for name, scenario in scenarios.items():
@@ -354,39 +440,67 @@ class TransportPage(QWidget):
 
     def state(self):
         widgets = ("tolerance", "iterations", "vot", "limit", "combinations", "arc", "values", "parallel_demand")
-        text = ("demand", "routes", "parallel")
-        combos = ("mode", "input", "reference", "methods", "criterion", "demand_mode", "demand_units", "dimension")
-        if self.simulation:
-            text += ("sumo_parameters",)
-            combos += ("simulation_method", "network_source")
+        combos = ("mode", "input", "reference", "methods", "criterion", "demand_mode", "demand_units",
+                  "dimension", "parallel_units", "network_source")
         inputs = {k: getattr(self, k).text() for k in widgets}
-        inputs.update({k: getattr(self, k).toPlainText() for k in text})
         inputs.update({k: getattr(self, k).currentText() for k in combos})
+        inputs.update(demand=self.demand.toPlainText(), routes=self.routes.toPlainText(),
+                      parallel=parallel_csv(self.parallel.rows()) if self.parallel.rows() else "",
+                      od_drafts={**self.od_drafts, self._demand_format: self.demand.toPlainText()},
+                      local_graph=self.local_graph, local_original=self.local_original)
+        if self.simulation:
+            inputs.update(sumo_parameters=self.sumo_parameters.toPlainText(),
+                          simulation_method=self.simulation_method.currentText())
         return inputs
 
     def set_state(self, inputs, *, reset=False):
         inputs = inputs.copy()
+        if inputs.get("input") == "Rutas paralelas afines":
+            inputs["input"] = "Rutas paralelas"
         if self.simulation and "simulation_method" not in inputs and inputs.get("sumo_parameters"):
             try:
                 config = sumo_adapter.Simulation(**json.loads(inputs["sumo_parameters"]))
                 if config.iterations:
                     inputs["simulation_method"] = SIMULATION_METHODS[2 if config.marginal else 1]
             except (ValueError, TypeError):
-                pass  # Keep the input for the user to correct before running SUMO.
+                pass
         if reset:
             inputs = {**self.initial_inputs, **inputs}
         allowed = self.state()
+        for key in ("local_graph", "local_original", "od_drafts"):
+            if key in inputs:
+                value = inputs.pop(key)
+                setattr(self, key, dict(value) if key == "od_drafts" else value)
+        reference = inputs.pop("reference", self.reference.currentText())
+        self.refresh_scenarios()
+        if self.reference.findText(reference) >= 0:
+            self.reference.setCurrentText(reference)
+        if "demand_mode" in inputs:
+            mode = inputs.pop("demand_mode")
+            if self.demand_mode.findText(mode) >= 0:
+                with QSignalBlocker(self.demand_mode):
+                    self.demand_mode.setCurrentText(mode)
+                self.change_demand_format(mode, save_current=False)
         for k, v in inputs.items():
             if k not in allowed:
                 continue
             widget = getattr(self, k)
-            if isinstance(widget, QComboBox):
+            if k == "parallel":
+                # Preserve an incomplete old draft so it can be repaired in the table.
+                try:
+                    widget.set_rows(parallel_rows(v))
+                except ValueError:
+                    widget.setPlainText(v)
+            elif isinstance(widget, QComboBox):
                 widget.setCurrentText(v)
-            elif isinstance(widget, QPlainTextEdit):
+            elif isinstance(widget, (CsvTable, SimulationForm)):
                 widget.setPlainText(v)
             else:
                 widget.setText(v)
+        if self.simulation:
+            self.sumo_parameters.set_dynamic(self.simulation_method.currentIndex() != 0)
         self.update_form()
+        self.update_network()
 
     def add_scenario(self):
         if not self.editor.apply_pending():
@@ -398,7 +512,7 @@ class TransportPage(QWidget):
         if name in self.scenarios:
             self.error("Elija un nombre de escenario que todavía no exista.")
             return
-        graph = project.encode_graph(self.editor.graph)
+        graph = project.encode_graph(self.selected_network())
         inputs = self.state()
         same_input = (self.context is not None and self.context["graph"] == graph and self.context["inputs"] == inputs)
         self.scenarios[name] = {"graph": graph, "inputs": inputs,
@@ -406,14 +520,16 @@ class TransportPage(QWidget):
                                 "context": self.context if same_input else None}
         self.refresh_scenarios()
         self.reference.setCurrentText(name)
+        self.scenarios_changed.emit()
         self.status(f"Escenario guardado: {name}", 6000)
 
     def restore_scenario(self):
         name, accepted = QInputDialog.getItem(self, "Recuperar escenario", "Escenario", list(self.scenarios), 0, False)
         if accepted and name in self.scenarios:
             snapshot = self.scenarios[name]
-            self.editor.set_graph(project.decode_graph(snapshot["graph"]))
             self.set_state(snapshot.get("inputs", {}))
+            self.local_graph = snapshot["graph"]
+            self.network_source.setCurrentIndex(1)
             self.set_result(snapshot.get("result"), snapshot.get("context"))
 
     def remove_scenario(self):
@@ -421,19 +537,21 @@ class TransportPage(QWidget):
         if accepted and name in self.scenarios:
             del self.scenarios[name]
             self.refresh_scenarios()
+            self.scenarios_changed.emit()
 
     def example(self):
         mode = self.mode.currentText()
         if self.input.currentIndex() == 1 and mode in MODES[:3]:
-            self.parallel.setPlainText("10\t12\t15\n1\t0.5\t0.25")
+            self.parallel.set_rows(parallel_rows("10,12,15\n1,0.5,0.25"))
             self.parallel_demand.setText("12")
+            self.parallel_units.setCurrentText("veh/h")
+            self.set_result(None, None)
             return
         self.demand_units.setCurrentText("veh/h")
         original, modified, _ = transport.classic_braess()
         for _, _, _, data in project.graph_edges(modified):
             data["capacity"] = 1800.0
         if self.simulation:
-            self.network_source.setCurrentIndex(0)
             modified.graph["name"] = "Red física demostrativa"
             params = asdict(sumo_adapter.Simulation(duration=600, interval=60))
             self.sumo_parameters.setPlainText(json.dumps(params, indent=2))
@@ -445,44 +563,62 @@ class TransportPage(QWidget):
             self.demand_mode.setCurrentText("Lista OD")
             self.demand.setPlainText("O,D,4000")
             self.routes.clear()
-            self.scenarios.setdefault("Braess clásico · original", {"graph": project.encode_graph(original),
-                                                                     "inputs": self.state(), "result": None})
+            self.local_original = project.encode_graph(original)
             self.refresh_scenarios()
-            self.reference.setCurrentText("Braess clásico · original")
-        self.editor.set_graph(modified)
+            self.reference.setCurrentIndex(0)
+        self.local_graph = project.encode_graph(modified)
+        self.network_source.setCurrentIndex(1)
         self.set_result(None, None)
+
+    def show_import_error(self, filename, error, template):
+        self.error(f"{Path(filename).name} · {error}")
+        if self.show_template and QMessageBox.question(
+            self, "Importación", f"{Path(filename).name} · {error}\n\n¿Ver la plantilla?",
+        ) == QMessageBox.StandardButton.Yes:
+            self.show_template(template)
 
     def import_demand(self):
         filename, _ = QFileDialog.getOpenFileName(self, "Importar demanda", "", "CSV (*.csv)")
         if filename:
             try:
-                self.demand.setPlainText(Path(filename).read_text(encoding="utf-8-sig"))
-            except (OSError, UnicodeError) as exc:
+                text = Path(filename).read_text(encoding="utf-8-sig")
+                parse_demand(text, self.demand_mode.currentText(), self.demand_units.currentText())
+                self.demand.setPlainText(text)
+            except (OSError, ValueError) as exc:
+                self.show_import_error(filename, exc, self.demand_template())
+
+    def export_input(self, title, filename, contents):
+        name, _ = QFileDialog.getSaveFileName(self, title, filename, "CSV (*.csv)")
+        if name:
+            try:
+                path = Path(name)
+                if path.suffix.lower() != ".csv":
+                    path = path.with_name(path.name + ".csv")
+                path.write_text(contents, encoding="utf-8")
+            except OSError as exc:
                 self.error(exc)
 
     def export_demand(self):
-        filename, _ = QFileDialog.getSaveFileName(self, "Guardar datos OD", "demanda.csv", "CSV (*.csv)")
+        self.export_input("Guardar datos OD", "demanda.csv", self.demand.toPlainText() + "\n")
+
+    def import_parallel(self):
+        filename, _ = QFileDialog.getOpenFileName(self, "Importar funciones por ruta", "", "CSV (*.csv)")
         if filename:
             try:
-                Path(filename).write_text(self.demand.toPlainText() + "\n", encoding="utf-8")
-            except OSError as exc:
-                self.error(exc)
+                text = Path(filename).read_text(encoding="utf-8-sig")
+                parallel_graph(text, "1", "veh/h")
+                self.parallel.set_rows(parallel_rows(text))
+            except (OSError, ValueError) as exc:
+                self.show_import_error(filename, exc, "wardrop-so" if self.mode.currentText() == MODES[1] else "wardrop-ue")
+
+    def export_parallel(self):
+        self.export_input("Guardar funciones por ruta", "rutas.csv", parallel_csv(self.parallel.rows()))
 
     def read_demand(self):
         return parse_demand(self.demand.toPlainText(), self.demand_mode.currentText(), self.demand_units.currentText())
 
     def parallel_network(self):
-        matrix = np.asarray(matrix_text(self.parallel.toPlainText()))
-        if matrix.shape[0] != 2 or not np.all(np.isfinite(matrix)):
-            raise ValueError("Introduzca dos filas completas de tiempos libres y pendientes.")
-        graph = nx.MultiDiGraph(name="Rutas paralelas")
-        prescribed = []
-        for i, (free, slope) in enumerate(matrix.T, 1):
-            key = f"R{i}"
-            graph.add_edge("O", "D", key=key, id=key, name=f"Ruta {i}", model="afín", weight=float(free),
-                           t0=float(free), slope=float(slope))
-            prescribed.append((key,))
-        return graph, {("O", "D"): number(self.parallel_demand.text())}, {("O", "D"): prescribed}
+        return parallel_graph(parallel_csv(self.parallel.rows()), self.parallel_demand.text(), self.parallel_units.currentText())
 
     def installation(self):
         store = QSettings("GraphNet", "Transport")
@@ -523,16 +659,15 @@ class TransportPage(QWidget):
             demand = self.read_demand()
             prescribed = {}
             if mode in MODES[:3]:
-                for u, v, route in _rows(self.routes.toPlainText(), 3):
+                for u, v, route in fixed_rows(self.routes.toPlainText(), 3):
                     prescribed.setdefault((u, v), []).append(route.split())
-        reference = self.scenarios.get(self.reference.currentText())
-        original = project.decode_graph(reference["graph"]) if reference and mode in SCENARIOS else None
+        original = self.original_network() if mode in SCENARIOS else None
         context = {"mode": mode, "graph": project.encode_graph(graph), "inputs": self.state(),
                    "original": project.encode_graph(original) if original is not None else None}
         if mode == SETTINGS:
-            config = sumo_adapter.Simulation(**json.loads(self.sumo_parameters.toPlainText()))
             method = self.simulation_method.currentIndex()
-            config = replace(config, iterations=(config.iterations or 10) if method else 0, marginal=method == 2)
+            config = replace(self.sumo_parameters.config(dynamic=method != 0), marginal=method == 2)
+            sumo_adapter.validate_config(config)
             context["inputs"]["sumo_parameters"] = json.dumps(asdict(config), indent=2, ensure_ascii=False)
             installation = self.installation()
             if isinstance(demand, dict):
@@ -556,7 +691,7 @@ class TransportPage(QWidget):
             return context, lambda _, cancel: transport.compare_optima(graph, demand, prescribed=prescribed,
                                                                          cancelled=cancel, **settings)
         if mode in MODES[3:5] and original is None:
-            raise ValueError("Seleccione un escenario original.")
+            raise ValueError("Define la red original del ejercicio o elige un escenario guardado.")
         if mode == MODES[3]:
             return context, lambda _, cancel: transport.braess(original, graph, demand, cancelled=cancel, **settings)
         if mode == MODES[4]:
@@ -611,7 +746,9 @@ class TransportPage(QWidget):
         return {"funciones de costo": rows}
 
     def run_analysis(self):
-        if self.worker is not None or not self.editor.apply_pending():
+        active_source = self.network_source.currentData() is None and not (
+            self.mode.currentText() in MODES[:3] and self.input.currentIndex() == 1)
+        if self.worker is not None or (active_source and not self.editor.apply_pending()):
             return
         try:
             context, work = self.plan()
@@ -791,14 +928,20 @@ class TransportPage(QWidget):
         if self.result is None:
             self.error("Ejecute un análisis antes de exportar.")
             return
-        name, accepted = QInputDialog.getText(self, "Informe científico", "Nombre del informe")
-        if accepted:
+        if self.ask_report:
+            details = self.ask_report("Informe científico")
+        else:
+            name, accepted = QInputDialog.getText(self, "Informe científico", "Nombre del informe")
+            details = (name, self.metadata()) if accepted else None
+        if details is not None:
+            name, metadata = details
             try:
                 result = report_summary(self.result)
                 graph = project.decode_graph(self.context["graph"])
                 a, labels = core.graph_to_matrix(graph)
-                params = self.metadata()
-                params.update({k: v for k, v in self.context["inputs"].items() if v and k not in {"sumo_parameters"}})
+                params = metadata.copy()
+                params.update({k: v for k, v in self.context["inputs"].items()
+                               if v and k not in {"sumo_parameters", "od_drafts", "local_graph", "local_original"}})
                 if self.context["mode"] == SETTINGS:
                     params["Configuración SUMO"] = self.context["inputs"]["sumo_parameters"]
                 additional = []

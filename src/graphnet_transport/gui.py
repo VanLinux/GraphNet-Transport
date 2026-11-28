@@ -801,18 +801,18 @@ class MainWindow(Workspace, QMainWindow):
                 json.dumps(self._result, indent=2, ensure_ascii=False), encoding="utf-8"))
 
     def export_latex(self):
-        """The only required user input is the report's name."""
+        """Export the recorded result with optional administrative details."""
         if self._report_snapshot is None:
             QMessageBox.information(self, "GraphNet Transport", "Primero ejecute un cálculo.")
             return
-        name, accepted = QInputDialog.getText(self, "Nuevo reporte .tex", "Nombre del reporte:")
-        if not accepted:
+        details = self.report_details("Nuevo reporte .tex")
+        if details is None:
             return
-        if not name.strip():
-            QMessageBox.warning(self, "GraphNet Transport", "Introduzca un nombre para el reporte.")
-            return
+        name, metadata = details
         def generate():
-            document = reports.build_latex_report(name=name, **self._report_snapshot)
+            snapshot = self._report_snapshot.copy()
+            snapshot["parameters"] = {**snapshot["parameters"], **metadata}
+            document = reports.build_latex_report(name=name, **snapshot)
             path = reports.write_report(name, document)
             QMessageBox.information(self, "Reporte LaTeX generado", f"Archivo guardado en:\n{path}")
             self.statusBar().showMessage(f"Reporte .tex generado: {path}", 12000)

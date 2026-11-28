@@ -281,11 +281,29 @@ def _metrics(folder, mapping, generated, warmup, graph):
     return {"indicadores de corrida": statistics_row, "arcos por intervalo": edge_rows, "colas": queues, "rutas": routes}
 
 
+def validate_config(config):
+    limits = {"duration": (1, 2_000_000_000), "warmup": (0, 2_000_000_000), "interval": (1, 2_000_000_000),
+              "runs": (1, 30), "iterations": (0, 100), "seed": (0, 2_000_000_000)}
+    for field, (lo, hi) in limits.items():
+        value = getattr(config, field)
+        if type(value) is not int or not lo <= value <= hi:
+            raise ValueError(f"{field}: introduce un entero entre {lo} y {hi}.")
+    if not config.warmup < config.duration or config.interval > config.duration:
+        raise ValueError("El precalentamiento debe ser menor que la duración y el intervalo no puede excederla.")
+    if not all(type(getattr(config, field)) is bool for field in ("defaults", "animation", "marginal")):
+        raise ValueError("defaults, animation y marginal deben ser booleanos.")
+    if (not isinstance(config.vehicle_types, (list, tuple)) or not config.vehicle_types
+            or not all(isinstance(item, dict) for item in config.vehicle_types)):
+        raise ValueError("vehicle_types debe ser una lista de parámetros de vehículos.")
+    if (not isinstance(config.connections, (list, tuple))
+            or not all(isinstance(pair, (list, tuple)) and len(pair) == 2
+                       and all(isinstance(edge, str) and edge.strip() for edge in pair) for pair in config.connections)):
+        raise ValueError("connections debe contener pares de identificadores de arco.")
+
+
 def run(installation, graph, demand, config, folder, *, log=print, cancelled=None):
     """Create the physical network once and run independent seeds or DUA replications."""
-    if not (0 <= config.warmup < config.duration and 1 <= config.interval <= config.duration
-            and 1 <= config.runs <= 30 and 0 <= config.iterations <= 100 and 0 <= config.seed <= 2_000_000_000):
-        raise ValueError("Configure duración, calentamiento, intervalo, semilla y número de corridas válidos.")
+    validate_config(config)
     demand = list(demand)
     if not demand or not any(q > 0 for _, _, _, _, q in demand):
         raise ValueError("Ingrese demanda positiva para simular.")

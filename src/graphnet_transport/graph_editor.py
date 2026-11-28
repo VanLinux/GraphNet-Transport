@@ -1,59 +1,23 @@
 """Matrix, node and arc editing around a single authoritative graph."""
-import csv
-import io
 from pathlib import Path
 
 import networkx as nx
 import numpy as np
-from PySide6.QtCore import Signal, QTimer, Qt
+from PySide6.QtCore import QSignalBlocker, Signal, QTimer, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QInputDialog,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QInputDialog,
                                QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QSpinBox, QSplitter, QTabWidget, QToolButton,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from . import project
 from .visuals import Plot
 
-EDGE_FIELDS = (
-    ("id", "ID"), ("from", "Origen"), ("to", "Destino"), ("name", "Nombre"), ("weight", "Peso"),
-    ("model", "Función"), ("t0", "t₀ [min]"), ("slope", "Pendiente"), ("capacity", "Capacidad [veh/h]"),
-    ("alpha", "α"), ("beta", "β"), ("expression", "Función en x"), ("money", "Costo monetario"),
-    ("toll", "Peaje"), ("length_m", "Long. [m]"), ("speed_kmh", "Vel. libre [km/h]"),
-    ("lanes", "Carriles"), ("priority", "Prioridad"), ("mode", "Modo"), ("transfer", "Transbordo"),
-)
-NODE_FIELDS = (("id", "ID"), ("name", "Nombre"), ("x_m", "x [m]"), ("y_m", "y [m]"), ("junction", "Tipo SUMO"))
+from .csv_io import csv_text, number
+from .network_io import (EDGE_FIELDS, NODE_FIELDS, attribute_value, graph_from_file, graph_from_matrix,
+                         graph_table, graph_table_csv, matrix_text)
 
 
-def number(value):
-    return float(value.replace(",", "."))
-
-
-def matrix_text(text, delimiter=None):
-    if not text.strip():
-        raise ValueError("Pegue o importe una matriz con datos.")
-    if delimiter is None:
-        delimiter = "\t" if "\t" in text else ";" if ";" in text else ","
-    rows = list(csv.reader(io.StringIO(text), delimiter=delimiter))
-    rows = [r for r in rows if r]
-    if not rows or not rows[0] or any(len(row) != len(rows[0]) for row in rows):
-        raise ValueError("Todas las filas deben tener el mismo número de columnas.")
-    return [[number(v.strip()) if v.strip() else np.nan for v in row] for row in rows]
-
-
-def graph_from_matrix(text, kind, previous):
-    rows = matrix_text(text)
-    if max(len(rows), len(rows[0])) > 500:
-        raise ValueError("La interfaz admite hasta 500 filas y columnas.")
-    labels = list(previous)[:len(rows)]
-    index = 1
-    while len(labels) < len(rows):
-        if str(index) not in labels:
-            labels.append(str(index))
-        index += 1
-    return project.apply_matrix(rows, labels, previous.is_directed(), kind, previous)
-
-
-def fill(table, rows, headers=(), row_labels=()):
+def fill(table, rows, headers=(), row_labels=(), readonly_columns=()):
     table.blockSignals(True)
     try:
         table.clear()
@@ -66,7 +30,10 @@ def fill(table, rows, headers=(), row_labels=()):
         for i, row in enumerate(rows):
             for j, value in enumerate(row):
                 value = "" if value is None or (isinstance(value, float) and np.isnan(value)) else str(value)
-                table.setItem(i, j, QTableWidgetItem(value))
+                item = QTableWidgetItem(value)
+                if j in readonly_columns:
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                table.setItem(i, j, item)
     finally:
         table.blockSignals(False)
 
@@ -74,8 +41,9 @@ def fill(table, rows, headers=(), row_labels=()):
 class GraphEditor(QWidget):
     changed = Signal()
 
-    def __init__(self):
+    def __init__(self, show_template=None):
         super().__init__()
+        self.show_template = show_template
         self.graph = nx.MultiDiGraph(name="Grafo")
         self.graph.add_nodes_from(("1", "2", "3", "4"))
         self.pending = None
@@ -108,6 +76,7 @@ class GraphEditor(QWidget):
         self.tables.addTab(self.matrix, "Matriz")
         self.tables.addTab(self.nodes, "Nodos")
         self.tables.addTab(self.edges, "Arcos")
+        self.tables.currentChanged.connect(self.check_pending_table)
         for table in (self.matrix, self.nodes, self.edges):
             table.setAlternatingRowColors(True)
             table.itemChanged.connect(lambda _, field=table: self.request_update(field))
@@ -123,12 +92,27 @@ class GraphEditor(QWidget):
         opts = QHBoxLayout()
         actions = QToolButton(text="Editar red", popupMode=QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(actions)
-        for label, click in (("Importar CSV", self.open_csv), ("Columna de incidencia", self.add_column),
+        for label, click in (("Importar matriz CSV…", self.open_csv), ("Importar red .graph o GraphML…", self.import_network),
+                             ("Importar nodos CSV…", lambda: self.import_table("nodes")),
+                             ("Importar arcos CSV…", lambda: self.import_table("edges")),
+                             ("Exportar matriz CSV…", self.export_matrix),
+                             ("Exportar nodos CSV…", lambda: self.export_table("nodes")),
+                             ("Exportar arcos CSV…", lambda: self.export_table("edges")),
+                             ("Columna de incidencia", self.add_column),
                              ("Agregar arco", self.add_edge), ("Eliminar selección", self.delete_selected)):
             menu.addAction(label, click)
         actions.setMenu(menu)
         opts.addWidget(self.kind)
         opts.addWidget(actions)
+        if self.show_template:
+            templates = QToolButton(text="Plantillas", popupMode=QToolButton.ToolButtonPopupMode.InstantPopup)
+            library = QMenu(templates)
+            library.addAction("Matriz actual", lambda: self.show_template(self.previous_kind.lower()))
+            library.addAction("Nodos CSV", lambda: self.show_template("nodos"))
+            library.addAction("Arcos CSV", lambda: self.show_template("arcos"))
+            library.addAction("Red GraphML", lambda: self.show_template("red-intermodal"))
+            templates.setMenu(library)
+            opts.addWidget(templates)
         opts.addStretch()
         root.addLayout(opts)
         split = QSplitter(Qt.Orientation.Vertical)
@@ -167,10 +151,7 @@ class GraphEditor(QWidget):
             fill(self.matrix, matrix, columns, labels)
         if skip is not self.nodes:
             fill(self.nodes, [[key, *(attr.get(k) for k, _ in NODE_FIELDS[1:])] for key, attr in graph.nodes(data=True)],
-                 [label for _, label in NODE_FIELDS])
-            for i in range(self.nodes.rowCount()):
-                item = self.nodes.item(i, 0)
-                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                 [label for _, label in NODE_FIELDS], readonly_columns=(0,))
         if skip is not self.edges:
             fill(self.edges, [[data["id"], u, v, *(data.get(k) for k, _ in EDGE_FIELDS[3:])]
                               for u, v, _, data in project.graph_edges(graph)], [label for _, label in EDGE_FIELDS])
@@ -190,9 +171,16 @@ class GraphEditor(QWidget):
         self.changed.emit()
 
     def rename_graph(self):
-        self.graph.graph["name"] = self.name.text().strip() or "Grafo"
-        self.draw()
-        self.changed.emit()
+        name = self.name.text().strip() or "Grafo"
+        if self.graph.graph.get("name") != name:
+            self.graph.graph["name"] = name
+            self.draw()
+            self.changed.emit()
+
+    def check_pending_table(self):
+        if self.pending is not None and self.pending is not self.tables.currentWidget() and not self.apply_pending():
+            with QSignalBlocker(self.tables):
+                self.tables.setCurrentWidget(self.pending)
 
     def request_update(self, table):
         self.pending = table
@@ -219,7 +207,7 @@ class GraphEditor(QWidget):
                     for j, (field, _) in enumerate(NODE_FIELDS[1:], 1):
                         value = self.text(table, i, j)
                         if value:
-                            graph.nodes[key][field] = number(value) if field in ("x_m", "y_m") else value
+                            graph.nodes[key][field] = attribute_value(field, value, f"Fila {i + 1}")
                         else:
                             graph.nodes[key].pop(field, None)
             else:
@@ -236,9 +224,7 @@ class GraphEditor(QWidget):
                     for j, (field, _) in enumerate(EDGE_FIELDS[3:], 3):
                         value = self.text(table, i, j)
                         if value:
-                            data[field] = value if field in ("name", "model", "expression", "mode", "transfer") else number(value)
-                            if isinstance(data[field], float) and not np.isfinite(data[field]):
-                                raise ValueError(f"Valor no finito para {field} en {key}.")
+                            data[field] = attribute_value(field, value, f"Fila {i + 1}, arco {key}")
                         else:
                             data.pop(field, None)
                     graph.add_edge(u, v, key=key, **data)
@@ -290,13 +276,61 @@ class GraphEditor(QWidget):
         except ValueError as exc:
             self.status.setText(str(exc))
 
+    def file_error(self, filename, error, template):
+        self.status.setText(f"{Path(filename).name} · {error}")
+        if self.show_template:
+            button = QMessageBox.question(self, "Importación", f"{self.status.text()}\n\n¿Ver la plantilla?",
+                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            if button == QMessageBox.StandardButton.Yes:
+                self.show_template(template)
+
     def open_csv(self):
         filename, _ = QFileDialog.getOpenFileName(self, "Importar matriz", "", "CSV (*.csv)")
         if filename:
             try:
-                self.import_matrix(Path(filename).read_text(encoding="utf-8-sig"))
-            except (OSError, UnicodeError) as exc:
+                self.set_graph(graph_from_matrix(Path(filename).read_text(encoding="utf-8-sig"),
+                                                 self.kind.currentText(), self.graph))
+            except (OSError, ValueError) as exc:
+                self.file_error(filename, exc, self.kind.currentText().lower())
+
+    def import_network(self):
+        filename, _ = QFileDialog.getOpenFileName(self, "Importar red", "", "Redes (*.graph *.graphml)")
+        if filename:
+            from xml.etree.ElementTree import ParseError
+            try:
+                self.set_graph(graph_from_file(filename))
+            except (OSError, ValueError, ParseError, nx.NetworkXException) as exc:
+                self.file_error(filename, exc, "grafo-dirigido" if Path(filename).suffix.lower() == ".graph" else "red-intermodal")
+
+    def import_table(self, kind):
+        filename, _ = QFileDialog.getOpenFileName(self, "Importar tabla", "", "CSV (*.csv)")
+        if filename and self.apply_pending():
+            try:
+                self.set_graph(graph_table(Path(filename).read_text(encoding="utf-8-sig"), self.graph, kind))
+                self.tables.setCurrentWidget(self.nodes if kind == "nodes" else self.edges)
+            except (OSError, ValueError) as exc:
+                self.file_error(filename, exc, "nodos" if kind == "nodes" else "arcos")
+
+    def export_csv(self, name, content):
+        filename, _ = QFileDialog.getSaveFileName(self, "Guardar CSV", name, "CSV (*.csv)")
+        if filename:
+            try:
+                path = Path(filename)
+                if path.suffix.lower() != ".csv":
+                    path = path.with_name(path.name + ".csv")
+                path.write_text(content, encoding="utf-8")
+                self.status.setText(f"CSV guardado en {path}")
+            except OSError as exc:
                 self.status.setText(str(exc))
+
+    def export_matrix(self):
+        if self.apply_pending():
+            matrix, _, _ = project.matrix_from_graph(self.graph, self.kind.currentText())
+            self.export_csv("matriz.csv", csv_text([["" if not np.isfinite(v) else v for v in row] for row in matrix]))
+
+    def export_table(self, kind):
+        if self.apply_pending():
+            self.export_csv("nodos.csv" if kind == "nodes" else "arcos.csv", graph_table_csv(self.graph, kind))
 
     def add_column(self):
         if self.pending is not self.matrix and not self.apply_pending():
@@ -345,3 +379,32 @@ class GraphEditor(QWidget):
             keys = {self.text(self.edges, row, 0) for row in rows}
             graph.remove_edges_from([(u, v, key) for u, v, key in graph.edges(keys=True) if key in keys])
         self.set_graph(graph)
+
+
+
+def edit_graph(parent, source, title, *, prepare=None, kind=None):
+    """Edit a copy and return the accepted network."""
+    dialog = QDialog(parent)
+    dialog.setWindowTitle(title)
+    dialog.resize(850, 570)
+    layout = QVBoxLayout(dialog)
+    editor = GraphEditor()
+    editor.set_graph(source)
+    if kind:
+        editor.kind.setCurrentText(kind)
+    layout.addWidget(editor, 1)
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+    buttons.button(QDialogButtonBox.StandardButton.Save).setText("Usar red")
+    buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
+    buttons.accepted.connect(lambda: dialog.accept() if editor.apply_pending() else None)
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+    if prepare:
+        prepare(dialog)
+    try:
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            editor.rename_graph()
+            return editor.graph
+        return None
+    finally:
+        dialog.deleteLater()

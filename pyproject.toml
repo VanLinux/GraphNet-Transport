@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "graphnet-transport"
-version = "4.0.2"
+version = "4.0.3"
 description = "Scientific desktop application for graphs, transportation networks and Markov chains"
 readme = "README.md"
 requires-python = ">=3.10"

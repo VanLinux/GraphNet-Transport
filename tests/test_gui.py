@@ -114,7 +114,7 @@ def test_export_latex_from_gui(tmp_path, monkeypatch):
         w.load_example()
         w.calculate()
         assert w.report_button.isEnabled()
-        monkeypatch.setattr(QInputDialog, "getText", lambda *args: ("Camino óptimo #1", True))
+        monkeypatch.setattr(w, "report_details", lambda *args: ("Camino óptimo #1", w.project_metadata()))
         monkeypatch.setattr(reports, "default_report_dir", lambda: tmp_path)
         monkeypatch.setattr(QMessageBox, "information", lambda *args: None)
         w.export_latex()
@@ -156,8 +156,10 @@ def test_workspace_braess_project_roundtrip(tmp_path, monkeypatch):
         assert window.write_project(target)
         restored.load_workspace(target)
         assert restored.transport.result["Índice de Braess"] == pytest.approx(80 / 65)
-        assert len(restored.transport.scenarios) == 1
-        assert restored.graph_editor.graph.number_of_edges() == 5
+        assert not restored.transport.scenarios
+        assert restored.transport.original_network().number_of_edges() == 4
+        assert restored.transport.selected_network().number_of_edges() == 5
+        assert restored.graph_editor.graph.number_of_edges() == 2
         assert restored.project_payload()["metadata"] == window.project_payload()["metadata"]
     finally:
         window.close()
@@ -180,15 +182,17 @@ def test_small_window_scroll_and_demo_menu(monkeypatch):
         assert [action.text() for action in menus["Archivo"].actions() if ".tex" in action.text()] == [
             "Informe integral .tex…"
         ]
-        assert [action.text() for action in menus["Proyecto"].actions()] == ["Cargar caso demostrativo…", "Simular"]
+        assert [action.text() for action in menus["Proyecto"].actions()] == [
+            "Datos del proyecto…", "Gestión de grafos…", "Gestión de escenarios…", "Cargar caso demostrativo…", "Simular"
+        ]
         assert [action.text() for action in menus["Vista"].actions()] == [
-            "Modo oscuro", "Modo claro", "Maximizar o restaurar ventana"
+            "Modo oscuro", "Modo claro", "Mostrar u ocultar controles", "Maximizar o restaurar ventana"
         ]
         manual, *_ = menus["Ayuda"].actions()
         assert manual.text() == "Manual" and not manual.isEnabled()
 
         monkeypatch.setattr(QInputDialog, "getItem", lambda *args: ("Teoría de grafos", True))
-        demo, simulate, *_ = menus["Proyecto"].actions()
+        demo, simulate = menus["Proyecto"].actions()[-2:]
         demo.trigger()
         assert window.graph_editor.graph.number_of_edges() > 0
         window.open_module(1, 1)
@@ -338,5 +342,106 @@ def test_help_opens_published_manual_and_contact(monkeypatch):
         monkeypatch.setattr(QDialog, "exec", check_about)
         actions[-1].trigger()
         assert opened == [url, "mailto:prof.benitezgh@gmail.com"]
+    finally:
+        window.close()
+
+
+def test_template_preview_does_not_modify_project_and_open_braess(monkeypatch):
+    from PySide6.QtWidgets import QPushButton
+    from graphnet_transport.templates import CATALOG
+
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    try:
+        assert not any(button.text() == "Preparar proyecto…" for button in window.stack.widget(0).findChildren(QPushButton))
+        home = window.project_payload()
+        help_menu = window.menuBar().actions()[-1].menu()
+        next(action for action in help_menu.actions() if action.text() == "Plantillas de archivos").trigger()
+        assert window.navigation.currentIndex() == 4
+        window.templates_page.search.setText("Braess .graph")
+        assert window.templates_page.template.key == "braess"
+        window.templates_page.copy_content()
+        assert app.clipboard().text() == CATALOG["braess"].content
+        assert window.project_payload() == home
+        window.templates_page.use_selected()
+        assert window.navigation.currentIndex() == 2
+        assert window.transport.mode.currentText() == "Paradoja de Braess"
+        _, solve = window.transport.plan()
+        result = solve(lambda message: None, None)
+        assert result["Original"]["UE"]["tiempo medio [min]"] == pytest.approx(65)
+        assert result["Modificada"]["SO"]["tiempo medio [min]"] == pytest.approx(64.6875)
+        assert result["Modificada"]["UE"]["tiempo medio [min]"] == pytest.approx(80)
+        assert result["Modificada"]["PoA"] == pytest.approx(80 / 64.6875)
+        assert result["Modificada"]["UE"]["verificación"]["mayor error de demanda OD [veh/h]"] < 1e-6
+
+        window.show_templates("adyacencia")
+        monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.No)
+        window.templates_page.use_selected()
+        assert window.graph_editor.graph.number_of_edges() == 5
+        assert window.navigation.currentIndex() == 4
+    finally:
+        window.close()
+
+
+def test_local_parallel_and_network_editor_workflows(monkeypatch):
+    from graphnet_transport import project, transport
+    from graphnet_transport.transport_ui import MODES
+
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    page = window.transport
+    try:
+        page.input.setCurrentText("Rutas paralelas")
+        page.parallel.set_rows([["Norte", "afín", "10", "0.02", "", "", "", ""],
+                                ["Sur", "constante", "15", "", "", "", "", ""]])
+        page.parallel_demand.setText("400")
+        _, solve = page.plan()
+        ue = solve(lambda message: None, None)
+        page.mode.setCurrentText(MODES[1])
+        _, solve = page.plan()
+        so = solve(lambda message: None, None)
+        assert ue["rutas"][0]["nombre"] == "Norte"
+        assert ue["rutas"][0]["flujo [veh/h]"] == pytest.approx(250)
+        assert so["rutas"][0]["flujo [veh/h]"] == pytest.approx(125)
+
+        original, modified, _ = transport.classic_braess()
+        page.mode.setCurrentText(MODES[3])
+        monkeypatch.setattr("graphnet_transport.transport_ui.edit_graph", lambda *args, **kwargs: original)
+        page.edit_network(original=True)
+        page.copy_original()
+        monkeypatch.setattr("graphnet_transport.transport_ui.edit_graph", lambda *args, **kwargs: modified)
+        page.edit_network()
+        page.demand.setPlainText("O,D,4000")
+        _, solve = page.plan()
+        assert solve(lambda message: None, None)["Paradoja"] is True
+        assert not page.scenarios
+        assert project.decode_graph(page.local_original).number_of_edges() == 4
+        assert window.graph_editor.graph.number_of_edges() == 0
+    finally:
+        window.close()
+
+
+@pytest.mark.parametrize("key,iterations", [("proyecto-sumo", 0), ("asignacion-dinamica", 2)])
+def test_sumo_template_runs_through_form(key, iterations, tmp_path, monkeypatch):
+    from graphnet_transport.templates import CATALOG
+
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    try:
+        window.use_template(CATALOG[key])
+        page = window.microsimulation
+        installation = page.installation()
+        if not {"sumo", "netconvert", "duarouter"} <= set(installation.binaries) or (iterations and not installation.dua_script):
+            pytest.skip("SUMO y sus ejecutables no están instalados")
+        location = tmp_path / key
+        location.mkdir()
+        monkeypatch.setattr("graphnet_transport.transport_ui.mkdtemp", lambda **kwargs: str(location))
+        page.sumo_parameters.fields["seed"].setText("29")
+        context, solve = page.plan()
+        assert json.loads(context["inputs"]["sumo_parameters"])["seed"] == 29
+        out = solve(lambda message: None, None)
+        result = out["corridas"][0]
+        assert len(result["asignación dinámica"]) == iterations
+        assert result["indicadores de corrida"]["completados"] > 0
     finally:
         window.close()

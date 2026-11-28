@@ -26,7 +26,7 @@ def test_latex_includes_inputs_results_and_metadata(tmp_path):
     assert r"b\#2" in tex
     assert "costo" in tex and "\n2\n" not in tex
     assert "Héctor Alonso Benítez García" in tex
-    assert "Versión 4.0.2" not in tex
+    assert "Versión 4.0.3" not in tex
     assert "inputenc" not in tex
     path = write_report("Ensayo A_1%", tex, tmp_path)
     assert path.exists()

@@ -7,13 +7,15 @@ from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QSettings,
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontDatabase, QPalette, QWheelEvent
 from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QInputDialog, QLabel, QLineEdit, QMessageBox,
                                QStackedWidget, QTabBar, QTabWidget, QVBoxLayout, QWidget, QAbstractSpinBox,
-                               QAbstractScrollArea, QDialog, QFrame, QFormLayout, QHBoxLayout, QPushButton,
-                               QScrollArea, QSizePolicy)
+                               QAbstractScrollArea, QDialog, QDialogButtonBox, QFrame, QFormLayout, QHBoxLayout, QPushButton,
+                               QScrollArea, QSizePolicy, QSplitter)
 
 from . import __author__, __version__, core, project, reports
-from .graph_editor import GraphEditor
+from .graph_editor import GraphEditor, matrix_text
 from .project_setup_ui import ProjectSetupDialog
-from .transport_ui import SETTINGS, TransportPage, collect_tables, report_summary, write_csv
+from .transport_ui import MODES, SETTINGS, TransportPage, collect_tables, report_summary, write_csv
+from .templates import SUMO
+from .templates_ui import TemplatesPage
 
 TRANSPORT_CATEGORIES = ("Equilibrio de transporte", "Redes intermodales")
 REPOSITORY = "https://github.com/VanLinux/GraphNet-Transport"
@@ -29,10 +31,16 @@ class Workspace:
         self.preferences = QSettings("GraphNet", "Transport")
         self.legacy = legacy
         self._legacy_module = None
-        self.graph_editor = GraphEditor()
-        self.transport = TransportPage(self.graph_editor, self.statusBar().showMessage, self.project_metadata)
+        self.graph_editor = GraphEditor(self.show_templates)
+        self.transport = TransportPage(self.graph_editor, self.statusBar().showMessage, self.project_metadata,
+                                       show_template=lambda key: self.show_templates(key, target=2),
+                                       prepare_dialog=self.install_scroll_filters, ask_report=self.report_details)
         self.microsimulation = TransportPage(self.graph_editor, self.statusBar().showMessage,
-                                             self.project_metadata, configure_sumo=self.sumo_preferences)
+                                             self.project_metadata, configure_sumo=self.sumo_preferences,
+                                             show_template=lambda key: self.show_templates(key, target=3),
+                                             prepare_dialog=self.install_scroll_filters, ask_report=self.report_details)
+        self.transport.scenarios_changed.connect(self.refresh_simulation_networks)
+        self.templates_page = TemplatesPage(self.use_template, self.statusBar().showMessage)
         self.graph_tabs = QTabWidget()
         self.graph_tabs.addTab(self.graph_editor, "Constructor")
         self.graph_tabs.addTab(legacy, "Algoritmos")
@@ -44,10 +52,11 @@ class Workspace:
         self.stack.addWidget(self.graph_tabs)
         self.stack.addWidget(self.transport_tabs)
         self.stack.addWidget(self.microsimulation)
+        self.stack.addWidget(self.templates_page)
         self.navigation = QTabBar()
         self.navigation.setObjectName("navigation")
         self.navigation.setExpanding(False)
-        for title in ("Inicio y alcance", "Teoría de grafos", "Transporte y tránsito", "Microsimulación"):
+        for title in ("Inicio y alcance", "Teoría de grafos", "Transporte y tránsito", "Microsimulación", "Plantillas"):
             self.navigation.addTab(title)
         self.navigation.currentChanged.connect(self.change_workspace)
         root = QWidget()
@@ -110,14 +119,9 @@ class Workspace:
         facts.addRow(self.info_label("Repositorio", "homeLabel"), self.web_link(REPOSITORY, "VanLinux/GraphNet-Transport"))
         content.addLayout(facts)
 
-        setup_row = QHBoxLayout()
-        setup = QPushButton("Preparar proyecto…")
-        setup.clicked.connect(self.prepare_project)
-        setup_row.addWidget(setup)
         self.project_summary = self.info_label("")
         self.update_project_summary()
-        setup_row.addWidget(self.project_summary, 1)
-        content.addLayout(setup_row)
+        content.addWidget(self.project_summary)
 
         sections = (
             ("Alcance", (
@@ -126,14 +130,14 @@ class Workspace:
                 "Microsimulación. Compara escenarios viales con SUMO y asignación dinámica.",
             )),
             ("Flujo de trabajo", (
-                "1. Identifica el proyecto y el analista en «Preparar proyecto».",
-                "2. Carga la red y la demanda, o construye el grafo en su pestaña.",
-                "3. Selecciona un algoritmo o configura una corrida de SUMO.",
-                "4. Revisa los resultados y genera el informe integral desde Archivo.",
+                "1. Abre la herramienta y captura los datos o importa una red compatible.",
+                "2. Consulta Plantillas para ver el formato de cada archivo y ejemplos utilizables.",
+                "3. Calcula o simula, revisa resultados y guarda el ejercicio o su informe.",
+                "4. Registra el nombre del estudio y del analista en Proyecto → Datos del proyecto si los necesitas.",
             )),
-            ("Supuestos principales", (
+            ("Supuestos y límites", (
                 "La asignación estática usa demanda origen–destino para un periodo y costos separables por arco.",
-                "SUMO trabaja con una red vial dirigida y demanda por intervalos o tasas aplicadas al periodo simulado.",
+                "SUMO requiere una red vial dirigida con geometría física. El peso matemático de un arco puede diferir del tiempo simulado.",
             )),
         )
         for heading, paragraphs in sections:
@@ -154,11 +158,13 @@ class Workspace:
         analyst = self._metadata["Analista"]
         self.project_summary.setText(f"{project_name} · {analyst}" if analyst else project_name)
 
-    def prepare_project(self):
+    def prepare_project(self, *, focus_network=False):
         if not self.graph_editor.apply_pending():
             self.open_module(1, 0)
             return
         dialog = ProjectSetupDialog(self)
+        if focus_network:
+            dialog.sources.setFocus()
         self.install_scroll_filters(dialog)
         try:
             if dialog.exec() != QDialog.DialogCode.Accepted:
@@ -217,13 +223,19 @@ class Workspace:
         menus = {
             "Archivo": (("Nuevo", self.new_project, "Ctrl+N"), ("Abrir…", self.open_project, "Ctrl+O"),
                         ("Guardar", self.save_project, "Ctrl+S"), ("Guardar como…", self.save_as, "Ctrl+Shift+S"),
+                        ("Importar matriz CSV…", self.import_matrix), ("Importar red…", self.import_network),
                         ("Exportar matriz CSV…", self.export_matrix_file), ("Exportar GraphML…", self.export_graph_file),
                         ("Informe integral .tex…", self.integrated_report), ("Salir", self.close, "Ctrl+Q")),
-            "Proyecto": (("Cargar caso demostrativo…", self.load_demonstration),
+            "Proyecto": (("Datos del proyecto…", self.prepare_project),
+                         ("Gestión de grafos…", lambda: self.prepare_project(focus_network=True)),
+                         ("Gestión de escenarios…", self.manage_scenarios),
+                         ("Cargar caso demostrativo…", self.load_demonstration),
                          ("Simular", lambda: self.open_module(3))),
             "Vista": (("Modo oscuro", lambda: self.set_theme(True)), ("Modo claro", lambda: self.set_theme(False)),
+                      ("Mostrar u ocultar controles", self.toggle_controls),
                       ("Maximizar o restaurar ventana", self.toggle_window, "F11")),
             "Ayuda": (("Manual", (lambda: QDesktopServices.openUrl(manual)) if manual else None),
+                      ("Plantillas de archivos", self.show_templates),
                       ("Link Overleaf", lambda: QDesktopServices.openUrl(QUrl("https://www.overleaf.com/project"))),
                       ("Acerca de", self.about)),
         }
@@ -242,7 +254,7 @@ class Workspace:
         self.stack.setCurrentIndex(index)
         title = f"GraphNet Transport — v{__version__}"
         self.setWindowTitle(f"Inicio y alcance — {title}" if index == 0 else title)
-        if index == 3:
+        if index in (2, 3):
             self.refresh_simulation_networks()
         if index not in (1, 2):
             return
@@ -261,11 +273,91 @@ class Workspace:
             (self.graph_tabs if index == 1 else self.transport_tabs).setCurrentIndex(tab)
 
     def refresh_simulation_networks(self):
-        self.microsimulation.set_network_sources(self._graphs, self.transport.scenarios)
+        for page in (self.transport, self.microsimulation):
+            page.set_network_sources(self._graphs, self.transport.scenarios)
+
+    def manage_scenarios(self):
+        options = {"Guardar escenario": self.transport.add_scenario,
+                   "Recuperar escenario": self.transport.restore_scenario,
+                   "Quitar escenario": self.transport.remove_scenario}
+        action, accepted = QInputDialog.getItem(self, "Gestión de escenarios", "Operación", list(options), 0, False)
+        if accepted:
+            options[action]()
+            self.refresh_simulation_networks()
+
+    def import_matrix(self):
+        self.open_module(1)
+        self.graph_editor.open_csv()
+
+    def import_network(self):
+        self.open_module(1)
+        self.graph_editor.import_network()
+
+    def show_templates(self, key=None, *, target=None):
+        self.templates_page.target = target
+        self.open_module(4)
+        if key:
+            self.templates_page.select(key)
+
+    def use_template(self, entry, target=None):
+        if any(page.worker is not None for page in (self.transport, self.microsimulation)):
+            QMessageBox.information(self, "Análisis en curso", "Termina o cancela el análisis activo antes de cargar la plantilla.")
+            return
+        def load():
+            kind = entry.kind
+            if kind == "project":
+                payload = project.loads(entry.content)
+                if self.confirm_project_change():
+                    self.apply_workspace(payload)
+                    self._project_path = None
+                    self.open_module(int(entry.destination))
+                    self._clean_payload = project.json_safe(self.project_payload())
+                return
+
+            if (self.graph_editor.pending or project.json_safe(self.project_payload()) != self._initial_payload):
+                choice = QMessageBox.question(self, "Usar plantilla",
+                    "La plantilla reemplazará los datos de entrada de la herramienta correspondiente. ¿Continuar?")
+                if choice != QMessageBox.StandardButton.Yes:
+                    return
+            if kind in {"matrix", "nodes", "edges", "graphml"}:
+                graph, = entry.graphs()
+                self.graph_editor.set_graph(graph)
+                if kind == "matrix":
+                    self.graph_editor.kind.setCurrentText(entry.destination)
+                    self.graph_editor.tables.setCurrentWidget(self.graph_editor.matrix)
+                elif kind in {"nodes", "edges"}:
+                    self.graph_editor.tables.setCurrentWidget(getattr(self.graph_editor, kind))
+                self.open_module(1)
+            elif kind == "algorithm":
+                self.open_module(1, 1)
+                for i in range(self.category.count()):
+                    self.category.setCurrentIndex(i)
+                    task = self.task.findData(entry.destination)
+                    if task >= 0:
+                        self.task.setCurrentIndex(task)
+                        break
+                matrix = matrix_text(entry.content)
+                if entry.destination == "dijkstra":
+                    self.directed.setChecked(True)
+                self._set_grid(matrix)
+            elif kind == "parallel":
+                self.open_module(2)
+                self.transport.set_state({"mode": MODES[int(entry.destination)], "input": "Rutas paralelas",
+                                          "parallel": entry.content, "parallel_demand": "400", "parallel_units": "veh/h"})
+                self.transport.set_result(None, None)
+            elif kind == "demand":
+                target_index = 3 if entry.category == SUMO or target == 3 else 2
+                self.open_module(target_index)
+                page = self.microsimulation if target_index == 3 else self.transport
+                page.set_state({"demand_mode": entry.destination, "demand": entry.content,
+                                "demand_units": "veh/h", "input": "Red del constructor"})
+                page.set_result(None, None)
+            self.statusBar().showMessage(f"Plantilla cargada · {entry.name}", 5000)
+        self._action(load)
 
     def load_demonstration(self):
         index = self.navigation.currentIndex()
-        if index == 0:
+        if index in (0, 4):
             choices = ("Teoría de grafos", "Paradoja de Braess", "Microsimulación SUMO")
             choice, accepted = QInputDialog.getItem(self, "Caso demostrativo", "Elija un caso", choices, 0, False)
             if not accepted:
@@ -275,6 +367,15 @@ class Workspace:
             if index == 2:
                 self.transport.mode.setCurrentText("Paradoja de Braess")
 
+        if index in (2, 3):
+            page = self.microsimulation if index == 3 else self.transport
+            if (page.result is not None or page.local_graph or page.local_original
+                    or page.demand.toPlainText() or page.parallel.toPlainText()):
+                if QMessageBox.question(self, "Caso demostrativo", "¿Reemplazar los datos del ejercicio actual?") != QMessageBox.StandardButton.Yes:
+                    return
+        if index == 1 and (self.graph_editor.graph.number_of_edges() or self._result or self.graph_editor.pending):
+            if QMessageBox.question(self, "Caso demostrativo", "¿Reemplazar los datos de grafos con el caso demostrativo?") != QMessageBox.StandardButton.Yes:
+                return
         if index == 3:
             self.microsimulation.example()
         elif index == 2 and self.transport_tabs.currentWidget() is not self.legacy:
@@ -312,21 +413,61 @@ class Workspace:
         return self.write_project(self._project_path)
 
     def save_as(self):
+        answer = self.document_details("Guardar proyecto")
+        if answer is None:
+            return False
+        _, metadata = answer
         name, _ = QFileDialog.getSaveFileName(self, "Guardar proyecto", "proyecto.graph", "GraphNet (*.graph)")
         if name:
             path = Path(name)
             if path.suffix.lower() != ".graph":
                 path = path.with_suffix(".graph")
-            return self.write_project(path)
+            return self.write_project(path, metadata=metadata)
         return False
 
-    def write_project(self, path):
+    def document_details(self, caption, *, report=False):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(caption)
+        form = QFormLayout(dialog)
+        title = QLineEdit()
+        name = QLineEdit(self._metadata["Proyecto"])
+        analyst = QLineEdit(self._metadata["Analista"])
+        if report:
+            form.addRow("Nombre del informe", title)
+        form.addRow("Proyecto (opcional)", name)
+        form.addRow("Analista (opcional)", analyst)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        proceed = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        proceed.setText("Continuar")
+        if report:
+            proceed.setEnabled(False)
+            title.textChanged.connect(lambda value: proceed.setEnabled(bool(value.strip())))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                return title.text().strip(), {"Proyecto": name.text().strip() or "Proyecto sin título",
+                                              "Analista": analyst.text().strip()}
+            return None
+        finally:
+            dialog.deleteLater()
+
+    def report_details(self, caption):
+        return self.document_details(caption, report=True)
+
+    def write_project(self, path, *, metadata=None):
         if not self.graph_editor.apply_pending():
             self.open_module(1, 0)
             return False
         try:
             payload = self.project_payload()
+            if metadata is not None:
+                payload["metadata"] = metadata
             project.save(path, payload)
+            if metadata is not None:
+                self._metadata = metadata.copy()
+                self.update_project_summary()
             self._project_path = Path(path)
             self._clean_payload = project.json_safe(payload)
             self.statusBar().showMessage(f"Proyecto guardado en {path}", 9000)
@@ -398,9 +539,9 @@ class Workspace:
             simulation["inputs"] = simulation_inputs
         self.transport.saved = analysis
         self.transport.refresh_scenarios()
+        self.refresh_simulation_networks()
         self.transport.set_state(inputs, reset=True)
         self.transport.set_result(**(current or no_result))
-        self.refresh_simulation_networks()
         self.microsimulation.set_state(simulation.get("inputs", {}), reset=True)
         self.microsimulation.saved = simulation.get("analysis", {}).copy()
         self.microsimulation.set_result(simulation.get("result"), simulation.get("context"))
@@ -445,8 +586,9 @@ class Workspace:
     def integrated_report(self):
         if not self.graph_editor.apply_pending():
             return
-        title, accepted = QInputDialog.getText(self, "Informe integral", "Nombre del informe")
-        if accepted:
+        details = self.report_details("Informe integral")
+        if details is not None:
+            title, metadata = details
             def generate():
                 matrix, nodes = core.graph_to_matrix(self.graph_editor.graph)
                 analyses = {**self.transport.saved, **self.microsimulation.saved}
@@ -455,9 +597,21 @@ class Workspace:
                     if scenario.get("result"):
                         result[f"Escenario · {name}"] = report_summary(scenario["result"])
                 result.update(self._math_results)
+                diagrams = []
+                seen = [project.encode_graph(self.graph_editor.graph)]
+                for record in analyses.values():
+                    context = record.get("context") or {}
+                    for key in ("original", "graph"):
+                        encoded = context.get(key)
+                        if encoded is not None and encoded not in seen:
+                            seen.append(encoded)
+                            graph = project.decode_graph(encoded)
+                            weights, labels = core.graph_to_matrix(graph)
+                            diagrams.append((graph.name or record.get("mode", key), weights, labels, graph.is_directed()))
                 tex = reports.build_latex_report(name=title, category="Proyecto", algorithm="Informe integral",
                     description="Resultados registrados de los análisis del proyecto.", input_help="Matriz de pesos del grafo activo.",
-                    matrix=matrix, results=result, row_labels=nodes, column_labels=nodes, parameters=self.project_metadata())
+                    matrix=matrix, results=result, row_labels=nodes, column_labels=nodes, parameters=metadata,
+                    additional_graphs=diagrams)
                 path = reports.write_report(title, tex)
                 self.statusBar().showMessage(f"Informe guardado en {path}", 12000)
             self._action(generate)
@@ -468,6 +622,19 @@ class Workspace:
             value, accepted = QInputDialog.getText(self, "Configuración de SUMO", label, text=initial)
             if accepted:
                 self.preferences.setValue("SUMO/" + key, value.strip())
+
+    def toggle_controls(self):
+        index = self.navigation.currentIndex()
+        splitter = {2: self.transport.splitter, 3: self.microsimulation.splitter}.get(index)
+        widget = splitter.widget(0) if splitter else None
+        if index == 1:
+            widget = self.legacy_controls if self.graph_tabs.currentWidget() is self.legacy else self.graph_editor.tables
+        elif index == 2 and self.transport_tabs.currentWidget() is self.legacy:
+            widget = self.legacy_controls
+        if index == 4:
+            widget = self.templates_page.findChild(QSplitter).widget(0)
+        if widget:
+            widget.setVisible(widget.isHidden())
 
     def toggle_window(self):
         self.showNormal() if self.isMaximized() else self.showMaximized()
@@ -514,6 +681,7 @@ class Workspace:
             page.network.repaint_theme(dark)
             page.series.repaint_theme(dark)
         self.theory_plot.repaint_theme(dark)
+        self.templates_page.plot.repaint_theme(dark)
         if self._result is not None:
             from . import presentation
             self.output.setHtml(presentation.render_result(self.category.currentText(), self.task.currentText(),
@@ -551,6 +719,9 @@ class Workspace:
                     policy.setHorizontalPolicy(QSizePolicy.Policy.Ignored)
                     control.setSizePolicy(policy)
                     control.setMinimumWidth(75)
+                    control.setToolTip(control.toolTip() or control.currentText())
+                    if control.count() and control.toolTip() == control.currentText():
+                        control.currentTextChanged.connect(control.setToolTip)
                 if isinstance(control, QAbstractSpinBox):
                     for editor in control.findChildren(QLineEdit):
                         editor.installEventFilter(self)

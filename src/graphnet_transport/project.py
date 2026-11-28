@@ -197,15 +197,19 @@ def json_safe(value):
     return value
 
 
+def dumps(payload):
+    return json.dumps(json_safe({"format": "GraphNet Transport", "schema": SCHEMA, **payload}),
+                      allow_nan=False, ensure_ascii=False, indent=2) + "\n"
+
+
 def save(path, payload):
     path = Path(path)
-    document = json.dumps(json_safe({"format": "GraphNet Transport", "schema": SCHEMA, **payload}),
-                          allow_nan=False, ensure_ascii=False, indent=2)
+    document = dumps(payload)
     temporary = None
     try:
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
             temporary = Path(output.name)
-            output.write(document + "\n")
+            output.write(document)
         os.replace(temporary, path)
     finally:
         if temporary is not None:
@@ -213,10 +217,32 @@ def save(path, payload):
 
 
 def load(path):
-    document = json.loads(Path(path).read_text(encoding="utf-8"))
+    return loads(Path(path).read_text(encoding="utf-8-sig"))
+
+
+def loads(text):
+    try:
+        document = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Proyecto .graph inválido en la línea {exc.lineno}, columna {exc.colno}.") from exc
+    try:
+        return _validate_document(document)
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("Proyecto .graph incompleto. Consulta la plantilla del formato nativo.") from exc
+
+
+def _validate_document(document):
     if not isinstance(document, dict) or document.get("format") != "GraphNet Transport" or document.get("schema") != SCHEMA:
         raise ValueError("El archivo no contiene un proyecto GraphNet compatible.")
     decode_graph(document["graph"])
+    if not isinstance(document.get("metadata", {}), dict):
+        raise ValueError("Los datos administrativos del proyecto deben ser un objeto.")
+    transport = document.get("transport", {})
+    simulation = document.get("microsimulation", {}).get("inputs", {})
+    for inputs in (transport, simulation):
+        for field in ("local_graph", "local_original"):
+            if inputs.get(field) is not None:
+                decode_graph(inputs[field])
     for graph in document.get("graphs", {}).values():
         decode_graph(graph)
     for scenario in document.get("scenarios", {}).values():

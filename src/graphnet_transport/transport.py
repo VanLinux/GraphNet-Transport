@@ -284,19 +284,41 @@ def assignment(graph, demand, *, objective="UE", method="Frank-Wolfe", tolerance
         for option in options:
             routes.setdefault((u, v, option), 0.0)
     total_demand = sum(od.values())
-    route_rows = [{"origen": u, "destino": v, "ruta": list(route), "flujo [veh/h]": volume,
+    _, shortest = load(weights(flow, marginal))
+    minimum = {(u, v): sum(costs[index[k]].marginal(flow[index[k]]) if marginal else final["costos"][index[k]]
+                           for k in route) for u, v, route in shortest}
+    assigned = defaultdict(float)
+    route_rows = [{"origen": u, "destino": v, "ruta": list(route),
+                   "nombre": " → ".join(str(links[k][2].get("name", k)) for k in route), "flujo [veh/h]": volume,
                    "tiempo [min]": float(sum(travel_times[index[k]] for k in route)),
                    "costo [min eq.]": float(sum(final["costos"][index[k]] for k in route)),
                    "costo marginal [min eq.]": float(sum(edge_rows[index[k]]["costo marginal [min eq.]"] for k in route)),
                    "utilizada": volume > 0}
                   for (u, v, route), volume in routes.items() if volume > 0 or (u, v) in choices]
+    max_used_gap = 0.0
+    reconstructed = np.zeros(len(links))
+    route_cost_key = "costo marginal [min eq.]" if marginal else "costo [min eq.]"
+    for row in route_rows:
+        pair = row["origen"], row["destino"]
+        volume = row["flujo [veh/h]"]
+        assigned[pair] += volume
+        gap = max(0.0, row[route_cost_key] - minimum[pair])
+        row["brecha al menor costo [min eq.]"] = gap
+        if volume > 0:
+            max_used_gap = max(max_used_gap, gap)
+        for key in row["ruta"]:
+            reconstructed[index[key]] += volume
+    checks = {"mayor error de demanda OD [veh/h]": max(abs(assigned[pair] - q) for pair, q in od.items()),
+              "mayor error de consistencia arco–ruta [veh/h]": float(np.max(np.abs(reconstructed - flow))),
+              "flujo mínimo por arco [veh/h]": float(flow.min()),
+              "mayor brecha de las rutas utilizadas [min eq.]": max_used_gap}
     return {"objetivo": objective, "método": method, "convergencia": converged, "tolerancia": tolerance,
             "criterio": criterion, "demanda [veh/h]": total_demand, "iteraciones": final["iteración"],
             "tiempo de cálculo [s]": perf_counter() - start, "brecha relativa": final["brecha relativa"],
             "costo total [veh·min eq./h]": final["costo total"],
             "costo medio [min eq.]": final["costo total"] / total_demand,
             "tiempo medio [min]": float(flow @ travel_times) / total_demand,
-            "arcos": edge_rows, "rutas": route_rows, "historial": history,
+            "arcos": edge_rows, "rutas": route_rows, "historial": history, "verificación": checks,
             **({"solución analítica afín": analytic} if analytic else {})}
 
 
@@ -317,8 +339,12 @@ def compare_optima(graph, demand, **settings):
     so = assignment(graph, demand, objective="SO", **settings)
     denominator = so["costo total [veh·min eq./h]"]
     usable = ue["convergencia"] is True and so["convergencia"] is True
-    poa = ue["costo total [veh·min eq./h]"] / denominator if usable and denominator else None
-    return {"UE": ue, "SO": so, "PoA": poa, "sobrecosto [%]": 100 * (poa - 1) if poa is not None else None,
+    poa = ue["costo total [veh·min eq./h]"] / denominator if usable and denominator > 0 else None
+    note = ("Solo interpretable cuando UE y SO cumplen el criterio de convergencia."
+            if not usable else "El costo SO debe ser positivo para calcular el cociente." if poa is None else
+            "Cociente de costos generalizados con la misma demanda y funciones de costo.")
+    return {"UE": ue, "SO": so, "PoA": poa, "interpretación": note,
+            "sobrecosto [%]": 100 * (poa - 1) if poa is not None else None,
             "diferencias por arco": _differences(ue["arcos"], so["arcos"], ("arco",)),
             "diferencias por ruta": _differences(ue["rutas"], so["rutas"], ("origen", "destino", "ruta"))}
 
@@ -329,12 +355,14 @@ def braess(original, modified, demand, *, comparison_tolerance=1e-5, **settings)
     a = before["UE"]["costo total [veh·min eq./h]"]
     b = after["UE"]["costo total [veh·min eq./h]"]
     comparable = before["UE"]["convergencia"] is True and after["UE"]["convergencia"] is True
-    index = b / a if a and comparable else None
+    index = b / a if a > 0 and comparable else None
     before_ids = {row["arco"] for row in before["UE"]["arcos"]}
     after_ids = {row["arco"] for row in after["UE"]["arcos"]}
     extension = before_ids < after_ids and all(
         u in modified and v in modified and modified.has_edge(u, v, k)
-        and modified[u][v][k] == attr for u, v, k, attr in nx.MultiDiGraph(original).edges(keys=True, data=True))
+        and link_cost(modified[u][v][k], settings.get("value_of_time", 0)) ==
+        link_cost(attr, settings.get("value_of_time", 0))
+        for u, v, k, attr in nx.MultiDiGraph(original).edges(keys=True, data=True))
     return {"Original": before, "Modificada": after, "Índice de Braess": index,
             "variación UE [%]": 100 * (index - 1) if index is not None else None,
             "Paradoja": (extension and index > 1 + comparison_tolerance) if index is not None else None,

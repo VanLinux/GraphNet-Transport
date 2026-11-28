@@ -1,5 +1,14 @@
 # Registro de cambios
 
+## 4.0.3
+
+- Datos administrativos opcionales y entradas editables desde cada herramienta.
+- Redes locales para ejercicios, tabla de costos por ruta y comparación de Braess sin escenarios previos.
+- Formularios SUMO para la corrida y los parámetros vehiculares.
+- Biblioteca local de plantillas con búsqueda, vistas y exportación individual o ZIP.
+- Lectura y exportación de tablas CSV de nodos y arcos. Extracción de redes de proyectos .graph.
+- Verificación de demanda, flujos y costos por ruta en asignación estática.
+
 ## 4.0.2
 
 - Inicio y alcance con datos del software, flujo de trabajo y supuestos.
