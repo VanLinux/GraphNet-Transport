@@ -818,13 +818,6 @@ class MainWindow(Workspace, QMainWindow):
             self.statusBar().showMessage(f"Reporte .tex generado: {path}", 12000)
         self._action(generate)
 
-    def about(self):
-        QMessageBox.about(self, "Acerca de GraphNet Transport",
-            f"<h3>GraphNet Transport — versión {__version__}</h3>"
-            "<p>Teoría de grafos, optimización de redes y cadenas de Markov.</p>"
-            f"<p><b>Desarrollador:</b> {__author__}</p>"
-            "<p>Software libre · GNU GPL v3.0</p>")
-
 
 def main():
     app = QApplication(sys.argv)

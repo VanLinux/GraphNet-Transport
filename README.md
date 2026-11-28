@@ -1,4 +1,4 @@
-# GraphNet Transport — versión 4.0.1
+# GraphNet Transport — versión 4.0.2
 
 **Graph Theory & Network Optimization** · Software libre · GNU GPL v3.0
 
@@ -33,6 +33,12 @@ graphnet
 ```
 
 También puede iniciarse mediante `python -m graphnet_transport`.
+
+## Novedades de la versión 4.0.2
+
+Desde **Inicio y alcance → Preparar proyecto** se pueden ingresar el nombre y el analista, importar la red y cargar demanda OD para el análisis estático y para SUMO. Los datos se incorporan al proyecto al pulsar **Aceptar**.
+
+**Archivo → Informe integral .tex** reúne los resultados del proyecto. **Ayuda → Acerca de** incluye el contacto del desarrollador.
 
 ## Novedades de la versión 4.0.1
 

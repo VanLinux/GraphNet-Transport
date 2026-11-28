@@ -17,7 +17,7 @@ def test_letter_paper_and_math_and_color_route():
     assert r'draw=routegreen' in text
     assert r'\begin{equation}' in text and r'\min_' in text
     assert 'Héctor Alonso Benítez García' in text
-    assert 'Versión 4.0.1' not in text
+    assert 'Versión 4.0.2' not in text
 
 
 def test_large_graph_has_honest_omission():

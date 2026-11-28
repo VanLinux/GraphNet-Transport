@@ -165,6 +165,7 @@ def test_workspace_braess_project_roundtrip(tmp_path, monkeypatch):
 
 
 def test_small_window_scroll_and_demo_menu(monkeypatch):
+    monkeypatch.delenv("GRAPHNET_MANUAL_URL", raising=False)
     from PySide6.QtCore import QPoint, QPointF, Qt
     from PySide6.QtGui import QWheelEvent
 
@@ -176,7 +177,13 @@ def test_small_window_scroll_and_demo_menu(monkeypatch):
         assert window.graph_editor.graph.number_of_edges() == 0
         menus = {action.text(): action.menu() for action in window.menuBar().actions()}
         assert tuple(menus) == ("Archivo", "Proyecto", "Vista", "Ayuda")
-        assert "Exportar .tex…" in {action.text() for action in menus["Archivo"].actions()}
+        assert [action.text() for action in menus["Archivo"].actions() if ".tex" in action.text()] == [
+            "Informe integral .tex…"
+        ]
+        assert [action.text() for action in menus["Proyecto"].actions()] == ["Cargar caso demostrativo…", "Simular"]
+        assert [action.text() for action in menus["Vista"].actions()] == [
+            "Modo oscuro", "Modo claro", "Maximizar o restaurar ventana"
+        ]
         manual, *_ = menus["Ayuda"].actions()
         assert manual.text() == "Manual" and not manual.isEnabled()
 
@@ -255,5 +262,81 @@ def test_microsimulation_uses_chosen_network_and_restores_legacy_projects(tmp_pa
         window.open_module(3)
         assert simulation.network_source.currentText() == "Grafo · Red alternativa"
         assert simulation.simulation_method.currentText() == SIMULATION_METHODS[1]
+    finally:
+        window.close()
+
+
+def test_project_preparation_accepts_or_discards_imports_and_saves(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QDialog, QFileDialog
+    from graphnet_transport.project_setup_ui import ProjectSetupDialog
+
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    matrix = tmp_path / "red.csv"
+    matrix.write_text("0,1\n0,0\n", encoding="utf-8")
+    demand = tmp_path / "demanda.csv"
+    demand.write_text("1,2,350\n", encoding="utf-8")
+    project_file = tmp_path / "estudio.graph"
+
+    def fill_setup(dialog, accepted):
+        dialog.name.setText("Corredor escolar")
+        dialog.analyst.setText("Analista de prueba")
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(matrix), "CSV"))
+        dialog.import_matrix()
+        monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(demand), "CSV"))
+        dialog.import_demand(dialog.demand_fields["transport"][2])
+        dialog.demand_fields["microsimulation"][0].setCurrentText("Intervalos SUMO")
+        dialog.demand_fields["microsimulation"][2].setPlainText("1,2,0,300,180")
+        if accepted:
+            dialog.accept()
+        else:
+            dialog.reject()
+        return dialog.result()
+
+    try:
+        monkeypatch.setattr(ProjectSetupDialog, "exec", lambda dialog: fill_setup(dialog, False))
+        window.prepare_project()
+        assert window.graph_editor.graph.number_of_edges() == 0
+        assert not window.transport.demand.toPlainText()
+        assert window.project_metadata()["Proyecto"] == "Proyecto sin título"
+
+        monkeypatch.setattr(ProjectSetupDialog, "exec", lambda dialog: fill_setup(dialog, True))
+        window.prepare_project()
+        assert window.graph_editor.graph.has_edge("1", "2")
+        assert window.transport.read_demand() == {("1", "2"): 350}
+        assert window.microsimulation.read_demand() == [("1", "2", 0, 300, 180)]
+        assert "Corredor escolar" in window.project_summary.text()
+
+        assert window.write_project(project_file)
+        window.load_workspace(project_file)
+        assert window.project_metadata() == {"Proyecto": "Corredor escolar", "Analista": "Analista de prueba"}
+        assert window.transport.read_demand() == {("1", "2"): 350}
+    finally:
+        window.close()
+
+
+def test_help_opens_published_manual_and_contact(monkeypatch):
+    from PySide6.QtGui import QDesktopServices
+    from PySide6.QtWidgets import QDialog, QPushButton
+
+    app = QApplication.instance() or QApplication([])
+    url = "https://example.org/software/manual"
+    opened = []
+    monkeypatch.setenv("GRAPHNET_MANUAL_URL", url)
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda target: opened.append(target.toString()))
+    window = MainWindow()
+
+    def check_about(dialog):
+        send = next(button for button in dialog.findChildren(QPushButton) if button.text() == "Enviar correo")
+        send.click()
+        return QDialog.DialogCode.Accepted
+
+    try:
+        actions = window.menuBar().actions()[-1].menu().actions()
+        assert actions[0].isEnabled()
+        actions[0].trigger()
+        monkeypatch.setattr(QDialog, "exec", check_about)
+        actions[-1].trigger()
+        assert opened == [url, "mailto:prof.benitezgh@gmail.com"]
     finally:
         window.close()

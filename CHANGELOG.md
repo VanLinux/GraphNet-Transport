@@ -1,5 +1,11 @@
 # Registro de cambios
 
+## 4.0.2
+
+- Inicio y alcance con datos del software, flujo de trabajo y supuestos.
+- Ventana para preparar el proyecto e importar redes y demanda OD.
+- Menús simplificados y cuadro Acerca de con contacto por correo.
+
 ## 4.0.1
 
 - Inicio compacto y navegación por pestañas.

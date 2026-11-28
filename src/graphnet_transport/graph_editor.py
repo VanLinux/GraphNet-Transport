@@ -40,6 +40,19 @@ def matrix_text(text, delimiter=None):
     return [[number(v.strip()) if v.strip() else np.nan for v in row] for row in rows]
 
 
+def graph_from_matrix(text, kind, previous):
+    rows = matrix_text(text)
+    if max(len(rows), len(rows[0])) > 500:
+        raise ValueError("La interfaz admite hasta 500 filas y columnas.")
+    labels = list(previous)[:len(rows)]
+    index = 1
+    while len(labels) < len(rows):
+        if str(index) not in labels:
+            labels.append(str(index))
+        index += 1
+    return project.apply_matrix(rows, labels, previous.is_directed(), kind, previous)
+
+
 def fill(table, rows, headers=(), row_labels=()):
     table.blockSignals(True)
     try:
@@ -273,17 +286,7 @@ class GraphEditor(QWidget):
 
     def import_matrix(self, text):
         try:
-            rows = matrix_text(text)
-            if max(len(rows), len(rows[0])) > 500:
-                raise ValueError("La interfaz admite hasta 500 filas y columnas.")
-            current = list(self.graph)[:len(rows)]
-            index = 1
-            while len(current) < len(rows):
-                if str(index) not in current:
-                    current.append(str(index))
-                index += 1
-            self.set_graph(project.apply_matrix(rows, current, self.graph.is_directed(),
-                                               self.kind.currentText(), self.graph))
+            self.set_graph(graph_from_matrix(text, self.kind.currentText(), self.graph))
         except ValueError as exc:
             self.status.setText(str(exc))
 

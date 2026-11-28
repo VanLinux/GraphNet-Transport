@@ -67,6 +67,25 @@ def _rows(text, width):
     return data
 
 
+def parse_demand(text, mode, units):
+    unit_factor = 60 if units == "veh/min" else 1
+    if mode == "Matriz OD con encabezados":
+        delimiter = "\t" if "\t" in text else ";" if ";" in text else ","
+        rows = list(csv.reader(io.StringIO(text), delimiter=delimiter))
+        if len(rows) < 2 or len(rows[0]) < 2 or any(len(row) != len(rows[0]) for row in rows):
+            raise ValueError("La matriz OD requiere encabezados de nodos y celdas de demanda.")
+        records = [(row[0].strip(), v.strip(), number(q.strip()))
+                   for row in rows[1:] for v, q in zip(rows[0][1:], row[1:]) if q.strip()]
+    elif mode == "Intervalos SUMO":
+        return [(u, v, number(a), number(b), number(q) * unit_factor) for u, v, a, b, q in _rows(text, 5)]
+    else:
+        records = [(u, v, number(q)) for u, v, q in _rows(text, 3)]
+    result = {}
+    for u, v, q in records:
+        result[u, v] = result.get((u, v), 0) + transport.finite(q * unit_factor, "Demanda")
+    return result
+
+
 class TransportPage(QWidget):
     def __init__(self, editor, status, metadata, *, configure_sumo=None):
         super().__init__()
@@ -450,24 +469,7 @@ class TransportPage(QWidget):
                 self.error(exc)
 
     def read_demand(self):
-        text = self.demand.toPlainText()
-        mode = self.demand_mode.currentText()
-        unit_factor = 60 if self.demand_units.currentText() == "veh/min" else 1
-        if mode == "Matriz OD con encabezados":
-            delimiter = "\t" if "\t" in text else ";" if ";" in text else ","
-            rows = list(csv.reader(io.StringIO(text), delimiter=delimiter))
-            if len(rows) < 2 or len(rows[0]) < 2 or any(len(row) != len(rows[0]) for row in rows):
-                raise ValueError("La matriz OD requiere encabezados de nodos y celdas de demanda.")
-            records = [(row[0].strip(), v.strip(), number(q.strip()))
-                       for row in rows[1:] for v, q in zip(rows[0][1:], row[1:]) if q.strip()]
-        elif mode == "Intervalos SUMO":
-            return [(u, v, number(a), number(b), number(q) * unit_factor) for u, v, a, b, q in _rows(text, 5)]
-        else:
-            records = [(u, v, number(q)) for u, v, q in _rows(text, 3)]
-        result = {}
-        for u, v, q in records:
-            result[u, v] = result.get((u, v), 0) + transport.finite(q * unit_factor, "Demanda")
-        return result
+        return parse_demand(self.demand.toPlainText(), self.demand_mode.currentText(), self.demand_units.currentText())
 
     def parallel_network(self):
         matrix = np.asarray(matrix_text(self.parallel.toPlainText()))
