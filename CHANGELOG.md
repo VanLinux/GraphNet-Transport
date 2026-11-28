@@ -1,5 +1,12 @@
 # Registro de cambios
 
+## 4.0.1
+
+- Inicio compacto y navegación por pestañas.
+- Casos demostrativos desde el menú Proyecto.
+- Paneles con divisores ajustables y rueda del ratón reservada al desplazamiento.
+- Microsimulación con SUMO en su propia pestaña, con selección de red y método.
+
 ## 4.0.0
 
 - Áreas de teoría de grafos y transporte, inicio sin ejemplos y modos claro y oscuro.

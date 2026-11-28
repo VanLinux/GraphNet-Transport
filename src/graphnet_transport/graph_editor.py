@@ -8,7 +8,7 @@ import numpy as np
 from PySide6.QtCore import Signal, QTimer, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QInputDialog,
-                               QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox, QSplitter, QTabWidget,
+                               QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QSpinBox, QSplitter, QTabWidget, QToolButton,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from . import project
@@ -108,14 +108,18 @@ class GraphEditor(QWidget):
             bar.addWidget(widget)
         root.addLayout(bar)
         opts = QHBoxLayout()
+        actions = QToolButton(text="Editar red", popupMode=QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(actions)
         for label, click in (("Importar CSV", self.open_csv), ("Columna de incidencia", self.add_column),
                              ("Agregar arco", self.add_edge), ("Eliminar selección", self.delete_selected)):
-            button = QPushButton(label)
-            button.clicked.connect(click)
-            opts.addWidget(button)
-        opts.insertWidget(0, self.kind)
+            menu.addAction(label, click)
+        actions.setMenu(menu)
+        opts.addWidget(self.kind)
+        opts.addWidget(actions)
+        opts.addStretch()
         root.addLayout(opts)
         split = QSplitter(Qt.Orientation.Vertical)
+        split.setChildrenCollapsible(False)
         split.addWidget(self.tables)
         split.addWidget(self.plot)
         split.setSizes([250, 350])

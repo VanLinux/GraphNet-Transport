@@ -88,7 +88,7 @@ def test_count_report_has_formula_and_example():
     assert 'Cantidad exacta' in report and 'Longitud (aristas)' in report
     assert 'ruta_ejemplo' not in report
     assert 'draw=routegreen' in report
-    assert 'Versión 4.0.0' not in report
+    assert 'Versión 4.0.1' not in report
 
 
 def test_adjacency_zeros_are_absence_only_when_requested():

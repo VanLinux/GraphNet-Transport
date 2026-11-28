@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import io
 import json
 from pathlib import Path
@@ -13,10 +13,10 @@ from threading import Event
 
 import networkx as nx
 import numpy as np
-from PySide6.QtCore import QSettings, QThread, QTimer, Qt, Signal
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog,
+from PySide6.QtCore import QSettings, QSignalBlocker, QThread, QTimer, Qt, Signal
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QMenu,
                                QLabel, QLineEdit, QPlainTextEdit, QPushButton, QScrollArea, QSplitter,
-                               QTabWidget, QTextBrowser, QVBoxLayout, QWidget)
+                               QTabWidget, QTextBrowser, QToolButton, QVBoxLayout, QWidget)
 
 from . import core, experiments, presentation, project, reports, sumo_adapter, transport
 from .graph_editor import fill, matrix_text, number
@@ -25,9 +25,11 @@ from .visuals import Plot
 MODES = ("Primer principio de Wardrop (UE)", "Segundo principio de Wardrop (SO)", "Precio de la anarquía",
          "Paradoja de Braess", "Detección de arcos candidatos", "Asignación Todo o Nada", "Asignación incremental",
          "Sensibilidad", "Vulnerabilidad y cierre de arcos", "Flujo máximo y cuellos de botella",
-         "Funciones de costo", "Microsimulación SUMO")
+         "Funciones de costo")
 SCENARIOS = {"Paradoja de Braess", "Detección de arcos candidatos", "Sensibilidad"}
 SETTINGS = "Microsimulación SUMO"
+SIMULATION_METHODS = ("Simulación directa", "Asignación dinámica (duaIterate.py)",
+                      "Asignación dinámica con costo marginal")
 
 
 class Worker(QThread):
@@ -66,7 +68,7 @@ def _rows(text, width):
 
 
 class TransportPage(QWidget):
-    def __init__(self, editor, status, metadata):
+    def __init__(self, editor, status, metadata, *, configure_sumo=None):
         super().__init__()
         self.editor, self.status, self.metadata = editor, status, metadata
         self.scenarios = {}
@@ -74,10 +76,19 @@ class TransportPage(QWidget):
         self.result = None
         self.context = None
         self.worker = None
+        self.simulation = configure_sumo is not None
         form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         self.mode = QComboBox()
-        self.mode.addItems(MODES)
+        self.mode.addItems((SETTINGS,) if self.simulation else MODES)
         form.addRow("Análisis", self.mode)
+        self.simulation_method = QComboBox()
+        self.simulation_method.addItems(SIMULATION_METHODS)
+        form.addRow("Tipo de microsimulación", self.simulation_method)
+        self.network_source = QComboBox()
+        self.network_source.addItem("Red activa del constructor")
+        form.addRow("Red a microsimular", self.network_source)
         self.guide = QLabel()
         self.guide.setWordWrap(True)
         form.addRow(self.guide)
@@ -111,19 +122,25 @@ class TransportPage(QWidget):
         self.values = QLineEdit("0.5; 0.75; 1; 1.25; 1.5")
         form.addRow("Valores separados por ;", self.values)
         self.demand = QPlainTextEdit()
-        self.demand.setPlaceholderText("Origen, destino, demanda [veh/h]\nSUMO por intervalo: origen, destino, inicio [s], fin [s], demanda [veh/h]")
+        self.demand.setPlaceholderText(
+            "Origen, destino, demanda\nPor intervalo: origen, destino, inicio [s], fin [s], demanda"
+            if self.simulation else "Origen, destino, demanda")
         self.demand.setMaximumHeight(105)
         form.addRow("Pares OD", self.demand)
         self.demand_mode = QComboBox()
-        self.demand_mode.addItems(["Lista OD", "Intervalos SUMO", "Matriz OD con encabezados"])
+        self.demand_mode.addItems(["Lista OD", "Matriz OD con encabezados"])
+        if self.simulation:
+            self.demand_mode.addItem("Intervalos SUMO")
         form.addRow("Formato de demanda", self.demand_mode)
         self.demand_units = QComboBox()
         self.demand_units.addItems(["veh/h", "veh/min"])
         form.addRow("Unidad de entrada OD", self.demand_units)
-        od_buttons = QHBoxLayout()
-        od_buttons.addWidget(_button("Importar OD", self.import_demand))
-        od_buttons.addWidget(_button("Exportar OD", self.export_demand))
-        form.addRow(od_buttons)
+        od_files = QToolButton(text="Archivos OD", popupMode=QToolButton.ToolButtonPopupMode.InstantPopup)
+        od_menu = QMenu(od_files)
+        od_menu.addAction("Importar OD", self.import_demand)
+        od_menu.addAction("Exportar OD", self.export_demand)
+        od_files.setMenu(od_menu)
+        form.addRow(od_files)
         self.routes = QPlainTextEdit()
         self.routes.setPlaceholderText("Origen, destino, idArco1 idArco2 ...")
         self.routes.setMaximumHeight(90)
@@ -137,23 +154,31 @@ class TransportPage(QWidget):
         self.sumo_parameters = QPlainTextEdit(json.dumps(asdict(sumo_adapter.Simulation()), indent=2, ensure_ascii=False))
         self.sumo_parameters.setMaximumHeight(200)
         form.addRow("Configuración SUMO", self.sumo_parameters)
-        sumo_actions = QHBoxLayout()
-        sumo_actions.addWidget(_button("Comprobar SUMO", self.check_sumo))
-        sumo_actions.addWidget(_button("Abrir SUMO-GUI", self.sumo_gui))
-        form.addRow(sumo_actions)
-        self.actions = QHBoxLayout()
+        sumo_tools = QToolButton(text="Herramientas SUMO", popupMode=QToolButton.ToolButtonPopupMode.InstantPopup)
+        sumo_menu = QMenu(sumo_tools)
+        if self.simulation:
+            sumo_menu.addAction("Configurar SUMO…", configure_sumo)
+        sumo_menu.addAction("Comprobar SUMO", self.check_sumo)
+        sumo_menu.addAction("Abrir SUMO-GUI", self.sumo_gui)
+        sumo_tools.setMenu(sumo_menu)
+        form.addRow(sumo_tools)
+        actions = QHBoxLayout()
         self.run_button = _button("Ejecutar", self.run_analysis)
         self.cancel_button = _button("Cancelar", self.cancel)
         self.cancel_button.setEnabled(False)
-        self.actions.addWidget(self.run_button)
-        self.actions.addWidget(self.cancel_button)
-        form.addRow(self.actions)
+        actions.addWidget(self.run_button)
+        actions.addWidget(self.cancel_button)
         controls = QWidget()
         controls.setLayout(form)
         scroll = QScrollArea(widgetResizable=True)
-        scroll.setObjectName("transport_controls")
         scroll.setWidget(controls)
-        scroll.setMinimumWidth(285)
+        panel = QWidget()
+        panel.setObjectName("transport_controls")
+        panel.setMinimumWidth(205)
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(0, 0, 0, 0)
+        panel_layout.addWidget(scroll, 1)
+        panel_layout.addLayout(actions)
         self.output = QTextBrowser()
         self.output.setPlaceholderText("Los resultados del análisis aparecerán aquí.")
         self.log = QPlainTextEdit(readOnly=True)
@@ -170,8 +195,10 @@ class TransportPage(QWidget):
         right.addWidget(self.tabs)
         tools = QHBoxLayout()
         self.indicator = QComboBox()
-        self.indicator.addItems(["flujo [veh/h]", "tiempo [min]", "capacidad [veh/h]", "v/c", "velocidad [km/h]",
-                                 "densidad [veh/km]", "ocupación [%]", "cola [m]", "tiempo [s]"])
+        indicators = ["flujo [veh/h]", "capacidad [veh/h]", "v/c"]
+        indicators += (["velocidad [km/h]", "densidad [veh/km]", "ocupación [%]", "cola [m]", "tiempo [s]"]
+                       if self.simulation else ["tiempo [min]"])
+        self.indicator.addItems(indicators)
         self.indicator.currentIndexChanged.connect(self.refresh_network)
         self.frame = QComboBox()
         self.frame.currentIndexChanged.connect(self.refresh_network)
@@ -184,34 +211,56 @@ class TransportPage(QWidget):
         self.plot_kind.addItems(["Convergencia / indicador", "Flujo por ruta", "Tiempo por ruta",
                                  "Tiempo / costo del escenario", "Objetivo por iteración"])
         self.plot_kind.currentIndexChanged.connect(self.refresh_series)
-        tools.addWidget(self.plot_kind)
-        tools.addWidget(self.indicator)
-        tools.addWidget(self.frame)
-        tools.addWidget(self.play_button)
-        for label, handler in (("CSV", self.export_csv), ("Informe .tex", self.export_latex),
-                               ("PNG / SVG", self.export_plot), ("Archivos SUMO", self.export_sumo)):
-            tools.addWidget(_button(label, handler))
+        tools.addWidget(self.indicator, 1)
+        if self.simulation:
+            tools.addWidget(self.frame)
+            tools.addWidget(self.play_button)
+            self.plot_kind.hide()
+        else:
+            tools.addWidget(self.plot_kind, 1)
         right.addLayout(tools)
+        exports = QHBoxLayout()
+        exports.addStretch()
+        export = QToolButton(text="Exportar", popupMode=QToolButton.ToolButtonPopupMode.InstantPopup)
+        export_menu = QMenu(export)
+        items = [("CSV", self.export_csv), ("Informe .tex", self.export_latex), ("PNG / SVG", self.export_plot)]
+        if self.simulation:
+            items.append(("Archivos SUMO", self.export_sumo))
+        for label, handler in items:
+            export_menu.addAction(label, handler)
+        export.setMenu(export_menu)
+        exports.addWidget(export)
+        right.addLayout(exports)
+
         root = QVBoxLayout(self)
-        top = QHBoxLayout()
-        for label, handler in (("Cargar ejemplo", self.example), ("Guardar escenario", self.add_scenario),
-                               ("Recuperar escenario", self.restore_scenario), ("Quitar escenario", self.remove_scenario)):
-            top.addWidget(_button(label, handler))
-        root.addLayout(top)
-        split = QSplitter()
-        split.addWidget(scroll)
-        split.addWidget(area)
-        split.setSizes([380, 760])
-        root.addWidget(split)
+        if not self.simulation:
+            top = QHBoxLayout()
+            scenarios = QToolButton(text="Escenarios", popupMode=QToolButton.ToolButtonPopupMode.InstantPopup)
+            menu = QMenu(scenarios)
+            for label, handler in (("Guardar escenario", self.add_scenario), ("Recuperar escenario", self.restore_scenario),
+                                   ("Quitar escenario", self.remove_scenario)):
+                menu.addAction(label, handler)
+            scenarios.setMenu(menu)
+            top.addWidget(scenarios)
+            top.addStretch()
+            root.addLayout(top)
+        self.splitter = QSplitter()
+        self.splitter.addWidget(panel)
+        self.splitter.addWidget(area)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setSizes([360, 640])
+        root.addWidget(self.splitter)
         self.form = form
-        self.od_actions = od_buttons
-        self.sumo_actions = sumo_actions
+        self.od_actions = od_files
+        self.sumo_actions = sumo_tools
         self.mode.currentIndexChanged.connect(self.update_form)
         self.input.currentIndexChanged.connect(self.update_form)
         self.editor.changed.connect(self.update_network)
+        self.network_source.currentIndexChanged.connect(self.update_network)
         self.refresh_scenarios()
         self.update_form()
         self.update_network()
+        self.initial_inputs = self.state()
 
     def error(self, exc):
         self.log.appendPlainText(str(exc))
@@ -220,7 +269,7 @@ class TransportPage(QWidget):
 
     def update_form(self):
         mode = self.mode.currentText()
-        simulation = mode == SETTINGS
+        simulation = self.simulation
         parallel = self.input.currentIndex() == 1 and not simulation and mode not in SCENARIOS
         info = {
             "Primer principio de Wardrop (UE)": "Distribuye la demanda para que las rutas usadas de cada par OD tengan costo mínimo.",
@@ -232,14 +281,15 @@ class TransportPage(QWidget):
             "Vulnerabilidad y cierre de arcos": "Retira un arco por escenario y mide demanda sin acceso y variación de costos.",
             "Flujo máximo y cuellos de botella": "Usa el primer par OD como fuente y sumidero y muestra el corte mínimo.",
             "Funciones de costo": "Grafica el costo de los arcos de la red activa entre cero y la demanda total.",
-            SETTINGS: "Ejecuta SUMO en segundo plano. Especifique geometría en el constructor o mantenga defaults para estimarla.",
+            SETTINGS: "Elija una red y el tipo de microsimulación. Use los valores predeterminados para estimar la geometría que falte.",
         }
         self.guide.setText(info.get(mode, "Asigna la demanda a partir de caminos de menor costo."))
         self.run_button.setProperty("advanced", simulation)
         self.run_button.style().unpolish(self.run_button)
         self.run_button.style().polish(self.run_button)
         self.run_button.setText("Ejecutar SUMO" if simulation else "Ejecutar análisis")
-        for widget, visible in ((self.input, mode in MODES[:3]), (self.reference, mode in SCENARIOS),
+        for widget, visible in ((self.mode, not simulation), (self.simulation_method, simulation),
+                                (self.network_source, simulation), (self.input, mode in MODES[:3]), (self.reference, mode in SCENARIOS),
                                 (self.methods, mode not in {SETTINGS, *MODES[5:7], *MODES[9:11]}),
                                 (self.tolerance, not simulation and mode not in MODES[5:7] and mode not in MODES[9:11]),
                                 (self.criterion, not simulation and mode not in MODES[5:7] and mode not in MODES[9:11]),
@@ -254,9 +304,13 @@ class TransportPage(QWidget):
                                 (self.sumo_actions, simulation)):
             self.form.setRowVisible(widget, visible)
 
+    def selected_network(self):
+        source = self.network_source.currentData() if self.simulation else None
+        return self.editor.graph if source is None else project.decode_graph(source)
+
     def update_network(self):
         if self.result is None:
-            self.network.network([self.editor.graph])
+            self.network.network([self.selected_network()])
 
     def refresh_scenarios(self):
         name = self.reference.currentText()
@@ -266,18 +320,45 @@ class TransportPage(QWidget):
         if name in self.scenarios:
             self.reference.setCurrentText(name)
 
+    def set_network_sources(self, graphs, scenarios):
+        previous = self.network_source.currentText()
+        with QSignalBlocker(self.network_source):
+            self.network_source.clear()
+            self.network_source.addItem("Red activa del constructor")
+            for name, graph in graphs.items():
+                self.network_source.addItem(f"Grafo · {name}", graph)
+            for name, scenario in scenarios.items():
+                self.network_source.addItem(f"Escenario · {name}", scenario["graph"])
+            if self.network_source.findText(previous) >= 0:
+                self.network_source.setCurrentText(previous)
+        self.update_network()
+
     def state(self):
         widgets = ("tolerance", "iterations", "vot", "limit", "combinations", "arc", "values", "parallel_demand")
-        text = ("demand", "routes", "parallel", "sumo_parameters")
+        text = ("demand", "routes", "parallel")
         combos = ("mode", "input", "reference", "methods", "criterion", "demand_mode", "demand_units", "dimension")
+        if self.simulation:
+            text += ("sumo_parameters",)
+            combos += ("simulation_method", "network_source")
         inputs = {k: getattr(self, k).text() for k in widgets}
         inputs.update({k: getattr(self, k).toPlainText() for k in text})
         inputs.update({k: getattr(self, k).currentText() for k in combos})
         return inputs
 
-    def set_state(self, inputs):
+    def set_state(self, inputs, *, reset=False):
+        inputs = inputs.copy()
+        if self.simulation and "simulation_method" not in inputs and inputs.get("sumo_parameters"):
+            try:
+                config = sumo_adapter.Simulation(**json.loads(inputs["sumo_parameters"]))
+                if config.iterations:
+                    inputs["simulation_method"] = SIMULATION_METHODS[2 if config.marginal else 1]
+            except (ValueError, TypeError):
+                pass  # Keep the input for the user to correct before running SUMO.
+        if reset:
+            inputs = {**self.initial_inputs, **inputs}
+        allowed = self.state()
         for k, v in inputs.items():
-            if k not in self.state():
+            if k not in allowed:
                 continue
             widget = getattr(self, k)
             if isinstance(widget, QComboBox):
@@ -332,7 +413,8 @@ class TransportPage(QWidget):
         original, modified, _ = transport.classic_braess()
         for _, _, _, data in project.graph_edges(modified):
             data["capacity"] = 1800.0
-        if mode == SETTINGS:
+        if self.simulation:
+            self.network_source.setCurrentIndex(0)
             modified.graph["name"] = "Red física demostrativa"
             params = asdict(sumo_adapter.Simulation(duration=600, interval=60))
             self.sumo_parameters.setPlainText(json.dumps(params, indent=2))
@@ -432,7 +514,7 @@ class TransportPage(QWidget):
 
     def plan(self):
         mode = self.mode.currentText()
-        graph = self.editor.graph.copy()
+        graph = self.selected_network().copy()
         if self.input.currentIndex() == 1 and mode in MODES[:3]:
             graph, demand, prescribed = self.parallel_network()
         else:
@@ -447,6 +529,9 @@ class TransportPage(QWidget):
                    "original": project.encode_graph(original) if original is not None else None}
         if mode == SETTINGS:
             config = sumo_adapter.Simulation(**json.loads(self.sumo_parameters.toPlainText()))
+            method = self.simulation_method.currentIndex()
+            config = replace(config, iterations=(config.iterations or 10) if method else 0, marginal=method == 2)
+            context["inputs"]["sumo_parameters"] = json.dumps(asdict(config), indent=2, ensure_ascii=False)
             installation = self.installation()
             if isinstance(demand, dict):
                 demand = [(u, v, 0, config.duration, q) for (u, v), q in demand.items()]
@@ -576,7 +661,7 @@ class TransportPage(QWidget):
         self.play_button.setVisible(self.frame.count() > 1)
         if result is None:
             self.output.clear()
-            self.network.network([self.editor.graph])
+            self.update_network()
             self.series.series([], "", "", "")
             return
         displayed = report_summary(result, preview=True)
@@ -585,7 +670,8 @@ class TransportPage(QWidget):
                 {"Escenario": title, "UE [min]": content["UE"]["tiempo medio [min]"],
                  "SO [min]": content["SO"]["tiempo medio [min]"], "PoA": content["PoA"]}
                 for title, content in (("Original", result["Original"]), ("Modificada", result["Modificada"]))]
-        self.output.setHtml(presentation.render_result("Transporte y tránsito", context["mode"], displayed, dark=self.network.dark))
+        category = "Microsimulación" if self.simulation else "Transporte y tránsito"
+        self.output.setHtml(presentation.render_result(category, context["mode"], displayed, dark=self.network.dark))
         self.refresh_network()
         self.refresh_series()
 
@@ -720,8 +806,10 @@ class TransportPage(QWidget):
                     additional.append((previous.graph.get("name", "Escenario original"), mat, nodes, previous.is_directed()))
                 params["Red dirigida"] = "Sí" if graph.is_directed() else "No"
                 body = reports.build_latex_report(
-                    name=name, category="Transporte y tránsito", algorithm=self.context["mode"],
-                    description=methodology(self.context["mode"]), input_help="Flujos en veh/h y costos estáticos en minutos equivalentes.",
+                    name=name, category="Microsimulación" if self.simulation else "Transporte y tránsito",
+                    algorithm=self.context["mode"], description=methodology(self.context["mode"]),
+                    input_help=("Demanda en veh/h e intervalos en segundos." if self.simulation
+                                else "Flujos en veh/h y costos estáticos en minutos equivalentes."),
                     matrix=a, results=result, row_labels=labels, column_labels=labels, parameters=params,
                     additional_graphs=additional,
                 )

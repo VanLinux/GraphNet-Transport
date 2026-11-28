@@ -29,7 +29,6 @@ class Plot(FigureCanvasQTAgg):
         self._positions = None
         self._drag = None
         self._move = None
-        self.mpl_connect("scroll_event", self.zoom)
         self.mpl_connect("button_press_event", self.pick)
         self.mpl_connect("button_release_event", self.drop)
 
@@ -156,16 +155,6 @@ class Plot(FigureCanvasQTAgg):
         ax.grid(alpha=0.2)
         if series:
             ax.legend(facecolor=self.palette[0], labelcolor=fg)
-        self.draw_idle()
-
-    def zoom(self, event):
-        if not self._positions or event.inaxes is not self._positions[0] or event.xdata is None:
-            return
-        ax = event.inaxes
-        factor = 0.82 if event.button == "up" else 1 / 0.82
-        for values, center, setter in ((ax.get_xlim(), event.xdata, ax.set_xlim),
-                                        (ax.get_ylim(), event.ydata, ax.set_ylim)):
-            setter(*(center + (value - center) * factor for value in values))
         self.draw_idle()
 
     def pick(self, event):

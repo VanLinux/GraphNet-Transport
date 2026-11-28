@@ -138,7 +138,7 @@ def test_workspace_braess_project_roundtrip(tmp_path, monkeypatch):
     window = MainWindow()
     restored = MainWindow()
     try:
-        assert window.selector.currentText() == "Inicio y alcance"
+        assert window.navigation.tabText(window.navigation.currentIndex()) == "Inicio y alcance"
         assert window.graph_editor.graph.number_of_edges() == 0
         assert window.table.item(0, 1).text() == ""
         window.open_module(1, 0)
@@ -162,3 +162,98 @@ def test_workspace_braess_project_roundtrip(tmp_path, monkeypatch):
     finally:
         window.close()
         restored.close()
+
+
+def test_small_window_scroll_and_demo_menu(monkeypatch):
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    try:
+        window.resize(800, 480)
+        window.show()
+        assert window.graph_editor.graph.number_of_edges() == 0
+        menus = {action.text(): action.menu() for action in window.menuBar().actions()}
+        assert tuple(menus) == ("Archivo", "Proyecto", "Vista", "Ayuda")
+        assert "Exportar .tex…" in {action.text() for action in menus["Archivo"].actions()}
+        manual, *_ = menus["Ayuda"].actions()
+        assert manual.text() == "Manual" and not manual.isEnabled()
+
+        monkeypatch.setattr(QInputDialog, "getItem", lambda *args: ("Teoría de grafos", True))
+        demo, simulate, *_ = menus["Proyecto"].actions()
+        demo.trigger()
+        assert window.graph_editor.graph.number_of_edges() > 0
+        window.open_module(1, 1)
+        app.processEvents()
+        sidebar = window.legacy_controls
+        sidebar.verticalScrollBar().setValue(0)
+        assert sidebar.horizontalScrollBar().maximum() == 0
+        assert sidebar.verticalScrollBar().maximum() > 0
+
+        for widget, current in ((window.n, window.n.value), (window.task, window.task.currentIndex)):
+            before = current()
+            position = widget.rect().center()
+            event = QWheelEvent(QPointF(position), QPointF(widget.mapToGlobal(position)),
+                                QPoint(), QPoint(0, -120), Qt.MouseButton.NoButton,
+                                Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+            app.sendEvent(widget, event)
+            assert current() == before
+            assert sidebar.verticalScrollBar().value() > 0
+            sidebar.verticalScrollBar().setValue(0)
+
+        simulate.trigger()
+        assert window.navigation.tabText(window.navigation.currentIndex()) == "Microsimulación"
+        assert window.transport.mode.findText("Microsimulación SUMO") == -1
+        assert not window.microsimulation.demand.toPlainText()
+    finally:
+        window.hide()
+        window.close()
+
+
+def test_microsimulation_uses_chosen_network_and_restores_legacy_projects(tmp_path, monkeypatch):
+    from graphnet_transport import project, sumo_adapter, transport
+    from graphnet_transport.transport_ui import SETTINGS, SIMULATION_METHODS
+
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    try:
+        original, modified, _ = transport.classic_braess()
+        window.graph_editor.set_graph(original)
+        window._graphs["Red alternativa"] = project.encode_graph(modified)
+        old_project = window.project_payload()
+        del old_project["microsimulation"]
+        old_project["transport"].update({
+            "mode": SETTINGS, "demand_mode": "Intervalos SUMO", "demand": "O,D,0,420,600",
+            "sumo_parameters": '{"duration": 600, "interval": 60, "iterations": 3, "marginal": true}',
+        })
+        saved = tmp_path / "original.graph"
+        project.save(saved, old_project)
+        window.load_workspace(saved)
+        assert window.transport.mode.currentText() != SETTINGS
+        assert not window.transport.demand.toPlainText()
+
+        window.open_module(3)
+        simulation = window.microsimulation
+        assert simulation.simulation_method.currentText() == SIMULATION_METHODS[2]
+        assert simulation.demand.toPlainText() == "O,D,0,420,600"
+        simulation.network_source.setCurrentText("Grafo · Red alternativa")
+        simulation.simulation_method.setCurrentIndex(1)
+        monkeypatch.setattr(simulation, "installation", lambda: None)
+        monkeypatch.setattr(sumo_adapter, "run", lambda installation, graph, demand, config, folder, **kwargs:
+                            (graph.number_of_edges(), demand, config))
+        context, run = simulation.plan()
+        edges, demand, config = run(None, None)
+        assert edges == modified.number_of_edges()
+        assert demand == [("O", "D", 0, 420, 600)]
+        assert config.iterations == 3 and not config.marginal
+        assert context["inputs"]["network_source"] == "Grafo · Red alternativa"
+
+        current = tmp_path / "actual.graph"
+        assert window.write_project(current)
+        window.load_workspace(current)
+        window.open_module(3)
+        assert simulation.network_source.currentText() == "Grafo · Red alternativa"
+        assert simulation.simulation_method.currentText() == SIMULATION_METHODS[1]
+    finally:
+        window.close()

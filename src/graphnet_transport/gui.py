@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
     QTableWidget, QTableWidgetItem, QSplitter, QGroupBox, QLabel, QLineEdit,
     QSpinBox, QCheckBox, QPushButton, QComboBox, QTextBrowser, QFileDialog,
-    QMessageBox, QHeaderView, QInputDialog,
+    QMessageBox, QHeaderView, QInputDialog, QMenu, QScrollArea, QToolButton,
 )
 
 from . import __version__, __author__, core, reports, traversals, presentation, counting, project, graph_analysis
@@ -159,36 +159,40 @@ class MainWindow(Workspace, QMainWindow):
         root = QVBoxLayout(central)
         root.setContentsMargins(8, 6, 8, 6)
         header = QHBoxLayout()
-        for label, callback in [
+        files = QToolButton(text="Matrices y archivos", popupMode=QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(files)
+        for label, callback in (
             ("Abrir CSV", self.open_csv), ("Abrir GraphML", self.open_graphml),
             ("Guardar CSV", self.save_csv), ("Guardar GraphML", self.save_graphml),
-            ("Cargar ejemplo", self.load_example), ("Usar grafo del constructor", self.use_constructor_graph),
+            ("Usar grafo del constructor", self.use_constructor_graph),
             ("Enviar al constructor", self.send_to_constructor),
-        ]:
-            button = QPushButton(label)
-            button.clicked.connect(callback)
+        ):
+            action = menu.addAction(label, callback)
             if label == "Guardar GraphML":
-                self.save_graphml_button = button
-            header.addWidget(button)
+                self.save_graphml_action = action
+        files.setMenu(menu)
+        header.addWidget(files)
         header.addStretch()
         root.addLayout(header)
 
-        splitter = QSplitter(Qt.Horizontal)
-        root.addWidget(splitter)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        root.addWidget(splitter, 1)
         side = QWidget()
-        side.setMinimumWidth(235)
-        self.legacy_controls = side
+        scroll = QScrollArea(widgetResizable=True)
+        scroll.setMinimumWidth(210)
+        scroll.setWidget(side)
+        self.legacy_controls = scroll
         controls = QVBoxLayout(side)
         group = QGroupBox("Seleccione el tipo de cálculo")
         form = QFormLayout(group)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         self.category = QComboBox()
         self.category.addItems(GROUPS)
         form.addRow("Categoría", self.category)
         self.task = QComboBox()
         form.addRow("Algoritmo", self.task)
-        self.category_help = QLabel()
-        self.category_help.setWordWrap(True)
-        form.addRow(self.category_help)
         self.algorithm_help = QLabel()
         self.algorithm_help.setWordWrap(True)
         form.addRow(self.algorithm_help)
@@ -196,7 +200,7 @@ class MainWindow(Workspace, QMainWindow):
         self.directed = QCheckBox("Red dirigida")
         self.directed.setChecked(True)
         form.addRow(self.directed)
-        self.zero_absent = QCheckBox("0 = sin conexión (adyacencia)")
+        self.zero_absent = QCheckBox("0 = sin conexión")
         self.zero_absent.setChecked(True)
         self.zero_absent.setToolTip("Marque para matrices de adyacencia: 0=ausencia, 1=conexión. Desmarque para admitir arcos de costo cero.")
         form.addRow(self.zero_absent)
@@ -236,7 +240,8 @@ class MainWindow(Workspace, QMainWindow):
         controls.addWidget(group)
 
         count_group = QGroupBox("Dimensiones de la matriz")
-        count_layout = QHBoxLayout(count_group)
+        count_layout = QFormLayout(count_group)
+        count_layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.row_label = QLabel("Nodos")
         self.n = QSpinBox()
         self.n.setRange(1, 500)
@@ -245,25 +250,26 @@ class MainWindow(Workspace, QMainWindow):
         self.columns = QSpinBox()
         self.columns.setRange(1, 500)
         self.columns.setValue(4)
-        count_layout.addWidget(self.row_label)
-        count_layout.addWidget(self.n)
-        count_layout.addWidget(self.col_label)
-        count_layout.addWidget(self.columns)
+        count_layout.addRow(self.row_label, self.n)
+        count_layout.addRow(self.col_label, self.columns)
         resize_btn = QPushButton("Aplicar")
         resize_btn.clicked.connect(self.resize_matrix)
-        count_layout.addWidget(resize_btn)
+        count_layout.addRow(resize_btn)
         controls.addWidget(count_group)
         self.data_help = QLabel()
         self.data_help.setWordWrap(True)
         controls.addWidget(self.data_help)
         controls.addStretch()
-        splitter.addWidget(side)
+        splitter.addWidget(scroll)
 
         workspace = QWidget()
         workspace_layout = QVBoxLayout(workspace)
         self.matrix_title = QLabel("Matriz de entrada · doble clic para editar · Ctrl+V para pegar desde una hoja de cálculo")
         self.matrix_title.setWordWrap(True)
-        workspace_layout.addWidget(self.matrix_title)
+        matrix_panel = QWidget()
+        matrix_layout = QVBoxLayout(matrix_panel)
+        matrix_layout.setContentsMargins(0, 0, 0, 0)
+        matrix_layout.addWidget(self.matrix_title)
         self.table = QTableWidget(4, 4)
         self.table.setAlternatingRowColors(True)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
@@ -271,35 +277,42 @@ class MainWindow(Workspace, QMainWindow):
         self.table.itemChanged.connect(self._on_edit)
         self.paste_shortcut = QShortcut(QKeySequence.Paste, self.table)
         self.paste_shortcut.activated.connect(self.paste_matrix)
-        top = QSplitter(Qt.Horizontal)
+        top = QSplitter(Qt.Orientation.Horizontal)
+        top.setChildrenCollapsible(False)
         top.addWidget(self.table)
         self.theory_plot = Plot()
         top.addWidget(self.theory_plot)
         top.setSizes([420, 420])
-        workspace_layout.addWidget(top, 3)
+        matrix_layout.addWidget(top, 1)
+        details = QWidget()
+        details_layout = QVBoxLayout(details)
+        details_layout.setContentsMargins(0, 0, 0, 0)
         results_title = QHBoxLayout()
         results_title.addWidget(QLabel("Resultados"))
         results_title.addStretch()
-        export_json = QPushButton("Exportar JSON")
-        export_json.clicked.connect(self.export_result)
-        results_title.addWidget(export_json)
-        for name, callback in (("Exportar CSV", self.export_theory_csv), ("PNG / SVG", self.export_theory_plot)):
-            button = QPushButton(name)
-            button.clicked.connect(callback)
-            results_title.addWidget(button)
-        self.report_button = QPushButton("Generar informe científico (.tex)")
-        self.report_button.setToolTip("Solicita un nombre y guarda un .tex en Descargas, sin sobrescribir archivos.")
+        export = QToolButton(text="Exportar", popupMode=QToolButton.ToolButtonPopupMode.InstantPopup)
+        exports = QMenu(export)
+        exports.addAction("JSON", self.export_result)
+        exports.addAction("CSV", self.export_theory_csv)
+        exports.addAction("PNG / SVG", self.export_theory_plot)
+        self.report_button = exports.addAction("Informe .tex", self.export_latex)
         self.report_button.setEnabled(False)
-        self.report_button.clicked.connect(self.export_latex)
-        results_title.addWidget(self.report_button)
-        workspace_layout.addLayout(results_title)
+        export.setMenu(exports)
+        results_title.addWidget(export)
+        details_layout.addLayout(results_title)
         self.output = QTextBrowser()
         self.output.setReadOnly(True)
         self.output.setOpenExternalLinks(False)
         self.output.setPlaceholderText("Seleccione un algoritmo, introduzca sus datos y ejecute el cálculo para ver un resumen visual.")
-        workspace_layout.addWidget(self.output, 2)
+        details_layout.addWidget(self.output, 1)
+        vertical = QSplitter(Qt.Orientation.Vertical)
+        vertical.setChildrenCollapsible(False)
+        vertical.addWidget(matrix_panel)
+        vertical.addWidget(details)
+        vertical.setSizes([400, 250])
+        workspace_layout.addWidget(vertical, 1)
         splitter.addWidget(workspace)
-        splitter.setSizes([355, 845])
+        splitter.setSizes([360, 640])
 
         self.category.currentTextChanged.connect(self._on_category_changed)
         self.task.currentIndexChanged.connect(self._update_task)
@@ -435,7 +448,11 @@ class MainWindow(Workspace, QMainWindow):
 
     def load_example(self):
         if self._mode == "graph":
-            self.set_matrix([[0,4,2,np.nan],[np.nan,0,1,5],[np.nan,np.nan,0,3],[np.nan,np.nan,np.nan,0]])
+            directed = self.task.currentData() not in {"kruskal", "prim", "algebraic"}
+            self.directed.setChecked(directed)
+            matrix = np.array([[0, 4, 2, np.nan], [np.nan, 0, 1, 5],
+                               [np.nan, np.nan, 0, 3], [np.nan, np.nan, np.nan, 0]])
+            self.set_matrix(matrix if directed else np.fmin(matrix, matrix.T))
         elif self._mode == "assignment":
             self._set_grid([[4,1,3],[2,0,5],[3,2,2]])
         elif self._mode == "wardrop":
@@ -458,7 +475,7 @@ class MainWindow(Workspace, QMainWindow):
         if not self.graph_editor.apply_pending():
             return
         if self._mode != "graph":
-            category = "Redes intermodales" if self.selector.currentIndex() == 2 else "Estructura y matrices"
+            category = "Redes intermodales" if self.navigation.currentIndex() == 2 else "Estructura y matrices"
             self.category.setCurrentText(category)
         graph = project.graph_view(self.graph_editor.graph.copy())
         matrix, labels = core.graph_to_matrix(graph)
@@ -509,9 +526,8 @@ class MainWindow(Workspace, QMainWindow):
         group = GROUPS[self.category.currentText()]
         mode = input_mode(action)
         self._switch_mode(mode)
-        self.category_help.setText(group["intro"])
         self.algorithm_help.setText("Algoritmo: " + ALGORITHM_HELP[action])
-        self.data_help.setText("DATOS DE ENTRADA\n" + group["data"] + "\n\n" + ALGORITHM_HELP[action])
+        self.data_help.setText(group["data"])
         self.matrix_title.setText({
             "graph": "Matriz de red: pesos/capacidades (vacío = sin arco). Ctrl+V para pegar.",
             "markov": "Matriz estocástica P: filas de probabilidad (suma de cada fila = 1). Ctrl+V para pegar.",
@@ -544,7 +560,7 @@ class MainWindow(Workspace, QMainWindow):
         self.col_label.setVisible(mode in ("assignment", "wardrop"))
         self.columns.setVisible(mode in ("assignment", "wardrop"))
         self.n.setEnabled(mode != "wardrop")
-        self.save_graphml_button.setEnabled(mode == "graph")
+        self.save_graphml_action.setEnabled(mode == "graph")
         self._invalidate_result()
 
     def paste_matrix(self):

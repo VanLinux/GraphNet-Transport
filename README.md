@@ -1,4 +1,4 @@
-# GraphNet Transport — versión 4.0.0
+# GraphNet Transport — versión 4.0.1
 
 **Graph Theory & Network Optimization** · Software libre · GNU GPL v3.0
 
@@ -34,15 +34,15 @@ graphnet
 
 También puede iniciarse mediante `python -m graphnet_transport`.
 
-## Novedades de la versión 4.0.0
+## Novedades de la versión 4.0.1
 
 - Constructor con matrices de adyacencia, incidencia y pesos, tabla de arcos, visualización y edición de nodos.
 - Teoría de grafos y Transporte y tránsito en áreas de trabajo independientes.
 - Asignación estática para múltiples pares OD, Wardrop UE/SO, Braess, precio de la anarquía, sensibilidad y cierres.
-- SUMO opcional, ejecución sin interfaz, asignación dinámica con `duaIterate.py`, corridas y exportaciones XML.
+- Pestaña de microsimulación con configuración de SUMO, selección de red, simulación directa, asignación dinámica con `duaIterate.py` y exportaciones XML.
 - Proyectos `.graph`, reportes LaTeX y resultados exportables en CSV, GraphML, PNG y SVG.
 
-Consulte el [plan de desarrollo](docs/desarrollo-4.0.md). Para probar Braess, entre en **Transporte y tránsito → Paradoja de Braess**, cargue el ejemplo y ejecute. El tiempo medio UE pasa de **65 a 80 min** para 4,000 veh/h.
+Consulte el [plan de desarrollo](docs/desarrollo-4.0.md). Para probar Braess, entre en **Transporte y tránsito → Paradoja de Braess**, elija **Proyecto → Cargar caso demostrativo** y ejecute. El tiempo medio UE pasa de **65 a 80 min** para 4,000 veh/h.
 
 ## Historial de la versión 3.1.0
 
